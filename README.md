@@ -25,11 +25,13 @@
 | `harness/protocol.py` | 消息、工具声明、工具结果、模型响应、事件的纯数据定义 | IO、provider 字段、业务逻辑 |
 | `harness/model.py` | openai SDK 调用、消息编码、`tool_calls` 增量拼接、异常归一化 | 循环控制、工具执行、上下文裁剪 |
 | `harness/tools.py` | pydantic schema、注册表、审批、超时、截断、内置工具 | 模型调用 |
+| `harness/approval.py` | 审批策略（免审白名单、危险命令）与 Future 版审批闸门 | provider 字段、渲染 |
 | `harness/context.py` | 历史容器、token 估算、三级压缩 | 循环逻辑 |
 | `harness/agent.py` | 循环、停止条件、并行调度、中断收尾、yield 事件 | print、provider 格式 |
 | `harness/trace.py` | JSONL 落盘、模型/事件包装、离线回放 | 业务逻辑、网络调用 |
 | `harness/session.py` | 会话快照读写：JSON 序列化 + 原子替换 | 循环逻辑、网络调用 |
 | `cli.py` | 事件渲染、审批交互、trace 开关、会话续跑、配置装配 | 业务逻辑 |
+| `web/server.py` | HTTP/SSE 接口、会话管理、run 生命周期、审批转发 | 循环逻辑、工具实现 |
 
 ## 快速开始
 
@@ -92,21 +94,45 @@ def grep(args: GrepArgs) -> str:
 
 模型转发的参数会先经过 `model_validate`：字段缺失、类型不符、超出 `ge`/`le` 范围都会在**执行前**被拦住，失败原因作为工具结果回灌，模型能看到具体哪个字段错了并自行修正。
 
+### 并发控制
+
+同一轮里的多个工具调用默认并发执行（与 OpenAI `parallel_tool_calls`、Claude 多 `tool_use` 的行为一致）。冲突靠锁 key 收敛，而不是全局串行：
+
+```python
+@registry.register(lock=lambda args: path_key(args.path))   # 同文件串行，不同文件并行
+def write_file(args: WriteFileArgs) -> str: ...
+```
+
+内置策略：
+
+| 工具 | 锁 key | 效果 |
+|---|---|---|
+| `read_file` | 无 | 完全并行 |
+| `write_file` / `edit_file` | 解析后的绝对路径 | 同文件排队，不同文件并行 |
+| `bash` | `"shell"` | 命令之间串行（副作用无法静态判定） |
+
 内置四个工具：`bash`、`read_file`、`write_file`、`edit_file`。后三个限制在 workspace 内，越界直接拒绝；`edit_file` 要求 `old_string` 唯一匹配，避免误改。
 
 ### 审批
 
 `ToolRegistry(approve=...)` 是异步钩子，返回 `False` 时拒绝执行。拒绝不会中断循环，而是把"用户拒绝"作为工具结果回灌给模型，让模型自己换方案。
 
-CLI 的实现策略：
+谁来回填这个钩子由前端决定，harness 只提供两种现成实现：
+
+| 入口 | 实现 | 交互 |
+|---|---|---|
+| CLI | `cli.Approver` | 终端逐条 `y/n/a` |
+| Web | `harness.approval.ApprovalGate` | 把请求作为 SSE 事件发给浏览器，等 `POST` 回填；超时默认拒绝 |
+
+两边共享同一套策略（`harness/approval.py`）：`read_file` 免审，`bash` 命中 `rm -rf /`、`sudo`、`mkfs`、`dd if=` 等模式时标红危险，但最终仍由用户决定。CLI 交互不能复用 Future 版本（必须就地读键盘），策略却能复用，改规则只改一处。
+
+CLI 的行为：
 
 | 场景 | 行为 |
 |---|---|
 | `read_file` | 直接放行 |
 | 交互终端里的其余工具 | 逐条确认，`y` 允许 / `n` 拒绝 / `a` 本会话内该工具总是允许 |
 | 非交互（脚本、CI、管道） | 默认拒绝，需显式设置 `AGENT_AUTO_APPROVE=1` |
-
-`bash` 命令里命中 `rm -rf /`、`sudo`、`mkfs`、`dd if=` 等模式时会额外标红，但仍由用户决定。
 
 ## 上下文压缩
 
@@ -169,6 +195,51 @@ AGENT_AUTO_APPROVE=1 .venv/bin/python cli.py --replay traces/20261226-184209-260
 
 写入用临时文件 + `os.replace` 原子替换，写到一半被打断也不会损坏已有会话。文件损坏或版本不兼容时抛 `SessionError`，不会静默丢历史。
 
+## Web UI
+
+面向本地单用户：一个 FastAPI 服务 + 一个 React 页面，跑的是同一套 `Agent` 循环，没有第二份 agent 逻辑。
+
+```bash
+# 后端
+.venv/bin/pip install -r requirements.txt
+.venv/bin/uvicorn web.server:app --port 8000
+
+# 前端（开发时用 vite，/api 代理到 8000）
+cd web/frontend && npm install && npm run dev   # http://localhost:5173
+```
+
+只想要一个地址时先打包，FastAPI 会直接托管 `web/frontend/dist`：
+
+```bash
+cd web/frontend && npm run build && cd -
+.venv/bin/uvicorn web.server:app --port 8000     # http://127.0.0.1:8000
+```
+
+界面能力：流式输出（逐 token 追加）、工具卡片（参数 / 结果 / 耗时 / 失败标红）、审批按钮（允许 / 拒绝 / 本会话总是允许）、明亮与黑暗主题（跟随系统，可手动切换并记忆）、会话列表与历史回放。
+
+### 接口
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| `GET` | `/api/sessions` | 会话列表 |
+| `POST` | `/api/sessions` | 新建会话 |
+| `GET` | `/api/sessions/{id}` | 历史消息 + 统计 + 是否有在跑的 run |
+| `POST` | `/api/sessions/{id}/messages` | 提交一轮输入，立即返回 `run_id`（不阻塞） |
+| `GET` | `/api/sessions/{id}/events` | SSE 事件流，`?after=<seq>` 从指定序号补发 |
+| `POST` | `/api/runs/{id}/approval` | 回填审批结果 |
+| `POST` | `/api/runs/{id}/cancel` | 取消本轮 |
+| `GET` | `/api/sessions/{id}/trace` | 该会话的 trace JSONL |
+
+三条约束决定了这套接口的形状：
+
+1. **一个会话同时只允许一个 run**：并发提交返回 `409`，避免两条历史交错写进同一个 `Context`。
+2. **run 独立于 HTTP 连接**：`POST /messages` 只负责启动，事件写进内存缓冲并落 trace；浏览器断线、刷新都不影响执行，重连时凭 `seq` 补齐。`EventSource` 本身只支持 `GET`，所以提交和订阅拆成两个请求——顺带白拿了浏览器的自动重连。
+3. **心跳与事件分离**：空闲时每 15 秒发 SSE 注释帧（`sse-starlette` 的 `ping`），不占用事件序号。
+
+审批事件 (`approval_required`) 只是普通事件的一条：`ApprovalGate` 先把它发出去，再 `await` 一个 Future；前端 `POST` 回填后 `Future` 被唤醒，工具才真正执行。超时（默认 300 秒）按拒绝处理，用户关掉页面不会把 run 永久挂住。
+
+`web/frontend` 是 Vite + React + TypeScript + Tailwind v4 + shadcn/ui，事件到界面的折叠逻辑集中在 `src/lib/events.ts`，是纯函数，排查渲染顺序问题时可以直接单测。
+
 ## 环境变量
 
 | 变量 | 默认值 | 说明 |
@@ -183,17 +254,22 @@ AGENT_AUTO_APPROVE=1 .venv/bin/python cli.py --replay traces/20261226-184209-260
 | `AGENT_INCLUDE_USAGE` | `1` | 设为 `0` 时不发送 `stream_options`（部分网关不认） |
 | `AGENT_TRACE_DIR` | `traces` | trace 输出目录；设置后即使不加 `--trace` 也会落盘 |
 | `AGENT_SESSION` | 无 | 默认会话文件路径，等价于 `--session` |
+| `AGENT_WEB_SESSIONS` | `sessions` | Web 会话快照目录 |
+| `AGENT_WEB_PORT` | `8000` | `python -m web.server` 时的监听端口 |
+| `AGENT_APPROVAL_TIMEOUT` | `300` | Web 审批超时秒数，超时按拒绝处理 |
 
 ## 已知限制
 
 - **没有沙箱**：`bash` 可以逃出 workspace。文件工具做了路径守卫，但 shell 没有，接生产前必须补 bwrap / docker 或命令白名单。
-- **并行工具可能撞同一文件**：同一轮多个写操作会并发执行，需要按 path 加锁或串行化。
+- **`bash` 与文件工具不互斥**：`bash` 之间会串行，但它与 `write_file` 打同一文件时没有锁保护——shell 的副作用无法静态判定，彻底解决需要沙箱或文件变更检测。
 - **token 估算靠字符数**：中日韩字符按 1 token/字、其余按 4 字符/token 粗估，误差可能 20% 以上。
 - **嵌套参数模型未被充分验证**：pydantic 遇到嵌套模型会生成 `$defs` + `$ref`，部分 OpenAI 兼容网关对 `$ref` 支持不完整。
 
 ## 下一步
 
-1. 按 path 串行化写类工具
-2. 用 trace 攒回归用例集：固定 fixture + 断言工具结果与事件序列
-3. `tiktoken` 计量替代字符估算
-4. `bash` 沙箱
+1. 用 trace 攒回归用例集：固定 fixture + 断言工具结果与事件序列
+2. `tiktoken` 计量替代字符估算
+3. `bash` 沙箱
+4. MCP 接入：工具层已经是统一注册表，加一个 MCP client 把远端工具注册进来即可；`web/server.py` 只需在装配处多一行
+5. skill：本质是"系统提示词 + 一组工具"的组合包，等工具生态稳定后再抽
+6. 轨迹面板：`/api/sessions/{id}/trace` 已经能取到完整 JSONL，缺的只是右侧折叠 UI

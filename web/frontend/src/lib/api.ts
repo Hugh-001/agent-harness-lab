@@ -1,0 +1,62 @@
+import type { RunEvent, SessionDetail, SessionSummary } from '@/types'
+
+async function readError(response: Response): Promise<string> {
+  try {
+    const payload = await response.json()
+    if (typeof payload?.detail === 'string') return payload.detail
+    return JSON.stringify(payload)
+  } catch {
+    return `${response.status} ${response.statusText}`
+  }
+}
+
+async function getJSON<T>(url: string): Promise<T> {
+  const response = await fetch(url)
+  if (!response.ok) throw new Error(await readError(response))
+  return response.json() as Promise<T>
+}
+
+async function postJSON<T>(url: string, body?: unknown): Promise<T> {
+  const response = await fetch(url, {
+    method: 'POST',
+    headers: body === undefined ? undefined : { 'Content-Type': 'application/json' },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  })
+  if (!response.ok) throw new Error(await readError(response))
+  return response.json() as Promise<T>
+}
+
+export const api = {
+  listSessions: () => getJSON<SessionSummary[]>('/api/sessions'),
+  createSession: () => postJSON<{ id: string }>('/api/sessions'),
+  getSession: (id: string) => getJSON<SessionDetail>(`/api/sessions/${id}`),
+  sendMessage: (id: string, text: string) =>
+    postJSON<{ run_id: string }>(`/api/sessions/${id}/messages`, { text }),
+  approve: (runId: string, callId: string, approved: boolean, remember = false) =>
+    postJSON<{ ok: boolean }>(`/api/runs/${runId}/approval`, {
+      call_id: callId,
+      approved,
+      remember,
+    }),
+  cancel: (runId: string) => postJSON<{ cancelled: boolean }>(`/api/runs/${runId}/cancel`),
+}
+
+/**
+ * 订阅 run 事件。EventSource 只支持 GET，所以先用 POST 提交消息，
+ * 再用它拉取 /events；断线后浏览器会自动带 Last-Event-ID 重连，
+ * 服务端凭 seq 补齐，不丢事件。
+ */
+export function subscribe(
+  sessionId: string,
+  after: number,
+  onEvent: (event: RunEvent) => void,
+): () => void {
+  const source = new EventSource(`/api/sessions/${sessionId}/events?after=${after}`)
+  source.onmessage = (message) => {
+    const event = JSON.parse(message.data) as RunEvent
+    onEvent(event)
+    // run 结束后主动关闭，避免 EventSource 自动重连造成空转
+    if (event.type === 'run_end') source.close()
+  }
+  return () => source.close()
+}

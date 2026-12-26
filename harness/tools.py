@@ -9,6 +9,7 @@
 - schema 生成：从 Args 模型推导，不手写 JSON
 - 注册表：模型能看见哪些工具
 - 执行器：审批、超时、异常归一化、输出截断、校验失败回灌
+- 并发控制：按锁 key 串行冲突操作，未声明锁的工具完全并行
 - 内置工具：bash / 文件读写改
 """
 
@@ -68,6 +69,7 @@ class Tool:
     fn: Callable[..., Any]
     model: type[BaseModel] | None
     is_async: bool
+    lock_key: Callable[[Any], str] | None = None
 
 
 class ToolRegistry:
@@ -78,18 +80,32 @@ class ToolRegistry:
         max_output: int = 20_000,
     ) -> None:
         self._tools: dict[str, Tool] = {}
+        self._locks: dict[str, asyncio.Lock] = {}
         self._approve = approve
         self.timeout = timeout
         self.max_output = max_output
 
-    def register(self, fn: Callable[..., Any], name: str | None = None) -> Callable[..., Any]:
-        """可作装饰器使用；返回原函数，便于继续直接调用或测试。"""
+    def register(
+        self,
+        fn: Callable[..., Any] | None = None,
+        name: str | None = None,
+        lock: Callable[[Any], str] | None = None,
+    ) -> Any:
+        """可作装饰器：`@registry.register` 或 `@registry.register(lock=...)`。
+
+        lock 是锁 key 生成函数，接收已校验的 Args 模型。同 key 串行、不同 key 并发，
+        不声明则完全并行——只读工具就该什么都不加。
+        """
+        if fn is None:
+            return lambda target: self.register(target, name=name, lock=lock)
+
         spec = build_spec(fn, name)
         self._tools[spec.name] = Tool(
             spec=spec,
             fn=fn,
             model=_args_model(fn),
             is_async=inspect.iscoroutinefunction(fn),
+            lock_key=lock,
         )
         return fn
 
@@ -125,11 +141,15 @@ class ToolRegistry:
                 )
 
         started = time.monotonic()
+        # 只对声明了锁的工具做串行化：不同 key 仍然并发，同 key 才排队。
+        # 超时从真正开始执行算起，排队等待不计入，避免误报超时。
+        key = tool.lock_key(args[0]) if (tool.lock_key is not None and args) else None
         try:
-            if tool.is_async:
-                raw = await asyncio.wait_for(tool.fn(*args), self.timeout)
+            if key is None:
+                raw = await self._invoke(tool, args)
             else:
-                raw = await asyncio.wait_for(asyncio.to_thread(tool.fn, *args), self.timeout)
+                async with self._lock_for(key):
+                    raw = await self._invoke(tool, args)
         except asyncio.TimeoutError:
             return ToolResult(
                 call.call_id, call.name, f"工具执行超时（{self.timeout:.0f}s）", is_error=True,
@@ -145,6 +165,18 @@ class ToolRegistry:
         if len(text) > self.max_output:
             text = text[: self.max_output] + f"\n…[输出已截断，原始长度 {len(text)} 字符]"
         return ToolResult(call.call_id, call.name, text, duration_ms=_elapsed_ms(started))
+
+    async def _invoke(self, tool: Tool, args: tuple[Any, ...]) -> Any:
+        if tool.is_async:
+            return await asyncio.wait_for(tool.fn(*args), self.timeout)
+        return await asyncio.wait_for(asyncio.to_thread(tool.fn, *args), self.timeout)
+
+    def _lock_for(self, key: str) -> asyncio.Lock:
+        lock = self._locks.get(key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._locks[key] = lock
+        return lock
 
     async def execute_many(self, calls: list[ToolCall]) -> list[ToolResult]:
         """同一轮内的工具调用并发执行，结果顺序与调用顺序一致。"""
@@ -207,7 +239,14 @@ def register_builtin(registry: ToolRegistry, workspace: str | Path) -> None:
             raise ValueError(f"路径越界，只能操作 {root} 内的文件：{path}")
         return target
 
-    @registry.register
+    def path_key(path: str) -> str:
+        # 越界路径不在这里拦，交给执行阶段报错；锁只需要一个稳定的 key
+        try:
+            return str(resolve(path))
+        except ValueError:
+            return path
+
+    @registry.register(lock=lambda args: "shell")
     def bash(args: BashArgs) -> str:
         proc = subprocess.run(
             args.command,
@@ -237,14 +276,14 @@ def register_builtin(registry: ToolRegistry, workspace: str | Path) -> None:
             body += f"\n…[共 {len(lines)} 行，已截断]"
         return body or "（空文件）"
 
-    @registry.register
+    @registry.register(lock=lambda args: path_key(args.path))
     def write_file(args: WriteFileArgs) -> str:
         target = resolve(args.path)
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(args.content, encoding="utf-8")
         return f"已写入 {target.relative_to(root)}，{len(args.content)} 字符"
 
-    @registry.register
+    @registry.register(lock=lambda args: path_key(args.path))
     def edit_file(args: EditFileArgs) -> str:
         target = resolve(args.path)
         text = target.read_text(encoding="utf-8")
