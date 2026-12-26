@@ -3,10 +3,13 @@ import { CornerDownRight, GitBranch, Send, Square } from 'lucide-react'
 
 import { Button } from '@/components/ui/button'
 import { Textarea } from '@/components/ui/textarea'
+import type { PermissionMode } from '@/types'
 
 type Props = {
   running: boolean
+  mode: PermissionMode
   fork: { runId: string; text: string } | null
+  preset: { text: string; id: number } | null
   onSend: (text: string) => void
   onInterject: (text: string) => void
   onFork: (text: string) => void
@@ -14,13 +17,35 @@ type Props = {
   onCancel: () => void
 }
 
-export function Composer({ running, fork, onSend, onInterject, onFork, onCancelFork, onCancel }: Props) {
+function hintFor(mode: PermissionMode): string {
+  if (mode === 'read_only') return '只读模式：工具只能读取，写操作会被拒绝'
+  if (mode === 'accept_edits') return 'Enter 发送 · 文件写入自动执行，命令执行前仍会确认'
+  if (mode === 'auto') return 'Enter 发送 · 全放行模式：工具调用不再请求确认'
+  return 'Enter 发送 · Shift+Enter 换行 · 执行命令、写文件前会先请求确认'
+}
+
+export function Composer({
+  running,
+  mode,
+  fork,
+  preset,
+  onSend,
+  onInterject,
+  onFork,
+  onCancelFork,
+  onCancel,
+}: Props) {
   const [text, setText] = useState('')
 
   // 选中"分叉"后把该轮原文填进来，让用户直接改
   useEffect(() => {
     if (fork) setText(fork.text)
   }, [fork])
+
+  // 点击示例任务：填进输入框，用户可以改完再发
+  useEffect(() => {
+    if (preset) setText(preset.text)
+  }, [preset])
 
   const submit = () => {
     const value = text.trim()
@@ -84,7 +109,7 @@ export function Composer({ running, fork, onSend, onInterject, onFork, onCancelF
           ? 'Enter 分叉重跑 · Esc 取消'
           : running
             ? 'Enter 插入当前任务（下一轮开始前生效）· Shift+Enter 换行'
-            : 'Enter 发送 · Shift+Enter 换行 · 执行命令、写文件前会先请求确认'}
+            : hintFor(mode)}
       </p>
     </div>
   )

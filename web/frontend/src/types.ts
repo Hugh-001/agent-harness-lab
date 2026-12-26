@@ -21,10 +21,14 @@ export type SessionSummary = {
   running: boolean
 }
 
+/** 权限模式，与 harness/approval.py 的 PERMISSION_MODES 一一对应。 */
+export type PermissionMode = 'read_only' | 'default' | 'accept_edits' | 'auto'
+
 export type SessionDetail = {
   id: string
   title: string
   updated_at: number
+  permission_mode: PermissionMode
   stats: { messages: number; tokens: number; compactions: number }
   messages: RawMessage[]
   active_run: { id: string; last_seq: number; done: boolean } | null

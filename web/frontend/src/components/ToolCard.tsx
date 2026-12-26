@@ -13,12 +13,83 @@ import { Button } from '@/components/ui/button'
 import { cn } from '@/lib/utils'
 import type { ToolItem } from '@/types'
 
+const WRITE_TOOLS = new Set(['write_file', 'edit_file'])
+
 function argsSummary(item: ToolItem): string {
   const args = item.args as Record<string, unknown>
   if (typeof args.command === 'string') return args.command
   if (typeof args.path === 'string') return args.path
   const text = JSON.stringify(args)
   return text.length > 80 ? `${text.slice(0, 80)}…` : text
+}
+
+/** 工具结果里带 unified diff 时拆成"说明 + 差异"，前端按行着色。 */
+function splitDiff(text: string): { head: string; diff: string } | null {
+  const lines = text.split('\n')
+  const index = lines.findIndex((line) => line.startsWith('@@'))
+  if (index < 0) return null
+  let start = index
+  while (start > 0 && (lines[start - 1].startsWith('--- ') || lines[start - 1].startsWith('+++ '))) {
+    start -= 1
+  }
+  return { head: lines.slice(0, start).join('\n').trim(), diff: lines.slice(start).join('\n') }
+}
+
+function DiffView({ diff }: { diff: string }) {
+  return (
+    <pre className="max-h-64 overflow-auto p-2 font-mono text-[11.5px] leading-relaxed">
+      {diff.split('\n').map((line, index) => {
+        const added = line.startsWith('+') && !line.startsWith('+++')
+        const removed = line.startsWith('-') && !line.startsWith('---')
+        const hunk = line.startsWith('@@')
+        return (
+          <div
+            key={index}
+            className={cn(
+              'px-1',
+              added && 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-400',
+              removed && 'bg-destructive/10 text-destructive',
+              (hunk || line.startsWith('---') || line.startsWith('+++')) &&
+                'font-medium text-sky-700 dark:text-sky-400',
+            )}
+          >
+            {line || ' '}
+          </div>
+        )
+      })}
+    </pre>
+  )
+}
+
+function TodoView({ text }: { text: string }) {
+  return (
+    <div className="space-y-1 rounded-md bg-muted/50 p-2 text-[12px]">
+      {text.split('\n').map((line, index) => {
+        const done = line.startsWith('[x]')
+        const active = line.startsWith('[~]')
+        const pending = line.startsWith('[ ]')
+        if (!done && !active && !pending) {
+          return (
+            <p key={index} className="text-[11px] text-muted-foreground">
+              {line}
+            </p>
+          )
+        }
+        return (
+          <p
+            key={index}
+            className={cn(
+              'font-mono',
+              done && 'text-muted-foreground line-through',
+              active && 'font-medium text-amber-600 dark:text-amber-400',
+            )}
+          >
+            {line}
+          </p>
+        )
+      })}
+    </div>
+  )
 }
 
 function StatusBadge({ item }: { item: ToolItem }) {
@@ -65,6 +136,9 @@ export function ToolCard({ item, onApprove }: Props) {
   }, [item.status, item.isError])
 
   const awaiting = item.status === 'awaiting'
+  const result = item.result ?? ''
+  const diff = !item.isError && WRITE_TOOLS.has(item.name) ? splitDiff(result) : null
+  const isTodo = item.name === 'todo_write' && !item.isError && result !== ''
 
   return (
     <div
@@ -113,14 +187,25 @@ export function ToolCard({ item, onApprove }: Props) {
           {item.result !== undefined && (
             <div>
               <p className="mb-1 text-[10px] font-medium tracking-wide text-muted-foreground uppercase">结果</p>
-              <pre
-                className={cn(
-                  'max-h-64 overflow-auto rounded-md bg-muted/50 p-2 font-mono text-[11.5px] leading-relaxed whitespace-pre-wrap',
-                  item.isError && 'text-destructive',
-                )}
-              >
-                {item.result || '（无输出）'}
-              </pre>
+              {isTodo ? (
+                <TodoView text={result} />
+              ) : diff ? (
+                <div className="overflow-hidden rounded-md border bg-muted/40">
+                  {diff.head && (
+                    <p className="border-b px-2 py-1 text-[11px] text-muted-foreground">{diff.head}</p>
+                  )}
+                  <DiffView diff={diff.diff} />
+                </div>
+              ) : (
+                <pre
+                  className={cn(
+                    'max-h-64 overflow-auto rounded-md bg-muted/50 p-2 font-mono text-[11.5px] leading-relaxed whitespace-pre-wrap',
+                    item.isError && 'text-destructive',
+                  )}
+                >
+                  {result || '（无输出）'}
+                </pre>
+              )}
             </div>
           )}
         </div>

@@ -1,8 +1,27 @@
 """agent harness 核心：协议、模型、工具、上下文、循环、trace。"""
 
 from .agent import DEFAULT_SYSTEM_PROMPT, Agent
-from .approval import SAFE_TOOLS, ApprovalGate, ApprovalRequest, is_dangerous
-from .config import build_model_config, load_env, make_system_prompt, mcp_config_path, summary_enabled
+from .approval import (
+    DEFAULT_MODE,
+    FILE_WRITE_TOOLS,
+    PERMISSION_MODES,
+    READ_ONLY_TOOLS,
+    SAFE_TOOLS,
+    ApprovalGate,
+    ApprovalRequest,
+    decide,
+    deny_message,
+    is_dangerous,
+    normalize_mode,
+)
+from .config import (
+    build_model_config,
+    load_env,
+    load_instructions,
+    make_system_prompt,
+    mcp_config_path,
+    summary_enabled,
+)
 from .context import Context, ContextStats, estimate_tokens
 from .mcp import McpClient, McpError, McpManager, McpServerConfig, load_mcp_config
 from .model import ModelClient, ModelConfig, ModelError
@@ -30,11 +49,13 @@ __all__ = [
     "Agent",
     "ApprovalGate",
     "ApprovalRequest",
+    "DEFAULT_MODE",
     "DEFAULT_SYSTEM_PROMPT",
     "Context",
     "ContextStats",
     "ErrorEvent",
     "Event",
+    "FILE_WRITE_TOOLS",
     "Message",
     "McpClient",
     "McpError",
@@ -45,6 +66,8 @@ __all__ = [
     "ModelDone",
     "ModelError",
     "ModelResponse",
+    "PERMISSION_MODES",
+    "READ_ONLY_TOOLS",
     "ReplayModel",
     "SAFE_TOOLS",
     "SandboxConfig",
@@ -63,10 +86,13 @@ __all__ = [
     "TurnStart",
     "build_model_config",
     "build_spec",
+    "decide",
+    "deny_message",
     "estimate_tokens",
     "is_dangerous",
     "landlock_abi",
     "load_env",
+    "load_instructions",
     "load_mcp_config",
     "load_session",
     "load_context",
@@ -74,6 +100,7 @@ __all__ = [
     "mcp_config_path",
     "new_session_path",
     "new_trace_path",
+    "normalize_mode",
     "register_builtin",
     "save_session",
     "summary_enabled",

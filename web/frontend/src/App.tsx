@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { Moon, PanelRight, Sparkles, Sun, X } from 'lucide-react'
+import { Moon, PanelRight, ShieldCheck, Sparkles, Sun, X } from 'lucide-react'
 
 import { Composer } from '@/components/Composer'
 import { MessageItem } from '@/components/MessageItem'
@@ -9,17 +9,43 @@ import { Button } from '@/components/ui/button'
 import { useChat } from '@/hooks/useChat'
 import { useTheme } from '@/hooks/useTheme'
 import { useTrace } from '@/hooks/useTrace'
+import type { PermissionMode } from '@/types'
 
-function EmptyState() {
+const MODE_OPTIONS: { value: PermissionMode; label: string; hint: string }[] = [
+  { value: 'read_only', label: '只读', hint: '只允许读取文件与抓网页，写操作直接拒绝' },
+  { value: 'default', label: '需确认', hint: '写文件与执行命令前逐条确认' },
+  { value: 'accept_edits', label: '接受编辑', hint: '文件写入自动放行，命令仍需确认' },
+  { value: 'auto', label: '全放行', hint: '所有工具直接执行，不再确认' },
+]
+
+const SAMPLE_TASKS = [
+  '看下这个仓库怎么跑测试',
+  '把 README 里讲权限的那一节改清楚',
+  '抓一个网页，帮我整理要点',
+]
+
+function EmptyState({ onPick }: { onPick: (text: string) => void }) {
   return (
-    <div className="mx-auto mt-24 max-w-sm text-center">
+    <div className="mx-auto mt-24 max-w-md text-center">
       <div className="mx-auto mb-4 flex size-11 items-center justify-center rounded-xl border bg-card">
         <Sparkles className="size-5 text-muted-foreground" />
       </div>
       <h2 className="text-base font-medium">让 agent 替你动手</h2>
       <p className="mt-1.5 text-sm text-muted-foreground">
-        描述任务，它会调用工具执行；涉及执行命令或写文件时会先向你确认。
+        描述任务，它会调用工具执行；写文件和执行命令按当前权限模式处理。
       </p>
+      <div className="mt-5 flex flex-wrap justify-center gap-1.5">
+        {SAMPLE_TASKS.map((text) => (
+          <button
+            key={text}
+            type="button"
+            onClick={() => onPick(text)}
+            className="rounded-full border px-2.5 py-1 text-[11px] text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+          >
+            {text}
+          </button>
+        ))}
+      </div>
     </div>
   )
 }
@@ -30,6 +56,8 @@ export default function App() {
   const [traceOpen, setTraceOpen] = useState(false)
   // 选中"分叉"后，先把该轮原文填进输入框让用户改，确认后才真正发起
   const [forkTarget, setForkTarget] = useState<{ runId: string; text: string } | null>(null)
+  // 点击示例任务后把文本塞进输入框，id 变化触发 Composer 更新
+  const [preset, setPreset] = useState<{ text: string; id: number } | null>(null)
   const trace = useTrace(chat.sessionId, traceOpen, chat.running)
 
   const scrollRef = useRef<HTMLDivElement>(null)
@@ -61,7 +89,31 @@ export default function App() {
               运行中
             </span>
           )}
+          {(chat.running || chat.stats.turns > 0) && (
+            <span className="shrink-0 text-[11px] tabular-nums text-muted-foreground">
+              第 {chat.stats.turns} 轮
+              {chat.stats.tokens > 0 ? ` · ${chat.stats.tokens} tokens` : ''}
+            </span>
+          )}
           <div className="ml-auto flex items-center gap-1">
+            <label
+              className="flex items-center gap-1 rounded-md border bg-background px-1.5 py-1 text-[11px] text-muted-foreground transition-colors hover:bg-muted/60 has-[select:disabled]:opacity-50"
+              title={MODE_OPTIONS.find((option) => option.value === chat.mode)?.hint}
+            >
+              <ShieldCheck className="size-3.5" />
+              <select
+                value={chat.mode}
+                onChange={(event) => chat.setMode(event.target.value as PermissionMode)}
+                disabled={chat.running}
+                className="cursor-pointer bg-transparent text-[11px] outline-none disabled:cursor-not-allowed"
+              >
+                {MODE_OPTIONS.map((option) => (
+                  <option key={option.value} value={option.value}>
+                    {option.label}
+                  </option>
+                ))}
+              </select>
+            </label>
             <Button
               variant={traceOpen ? 'secondary' : 'ghost'}
               size="icon-sm"
@@ -100,7 +152,7 @@ export default function App() {
         >
           <div className="mx-auto flex max-w-3xl flex-col gap-4 px-5 py-6">
             {chat.items.length === 0 ? (
-              <EmptyState />
+              <EmptyState onPick={(text) => setPreset({ text, id: Date.now() })} />
             ) : (
               chat.items.map((item, index) => (
                 <MessageItem
@@ -119,7 +171,9 @@ export default function App() {
 
         <Composer
           running={chat.running}
+          mode={chat.mode}
           fork={forkTarget}
+          preset={preset}
           onSend={(text) => void chat.send(text)}
           onInterject={(text) => void chat.interject(text)}
           onFork={(text) => {

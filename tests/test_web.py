@@ -20,6 +20,8 @@ import httpx  # noqa: E402
 
 import web.server as srv  # noqa: E402
 
+from harness import ToolCall  # noqa: E402
+
 
 def _diff(types: list[str]) -> list[str]:
     expected = [
@@ -333,6 +335,84 @@ async def _cancel_case(report: Report, client: httpx.AsyncClient, session_id: st
     )
 
 
+async def _permission_mode_case(report: Report, client: httpx.AsyncClient) -> None:
+    """权限模式按 run 生效：只读直接拒绝写操作，不走审批。"""
+    srv.ModelClient = lambda config: ScriptedModel(
+        [
+            {
+                "text": "",
+                "tool_calls": [
+                    ToolCall("c1", "write_file", {"path": "blocked-by-mode.txt", "content": "x"})
+                ],
+                "finish_reason": "tool_calls",
+            },
+            {"text": "当前是只读模式，写入被拒绝。"},
+        ]
+    )
+    session_id = (await client.post("/api/sessions")).json()["id"]
+    started = await client.post(
+        f"/api/sessions/{session_id}/messages",
+        json={"text": "写个文件", "permission_mode": "read_only"},
+    )
+    body = started.json()
+    report.check(
+        "按 run 指定权限模式被接受",
+        started.status_code == 200 and body["permission_mode"] == "read_only",
+        started.text,
+    )
+
+    events: list[dict] = []
+    async with client.stream("GET", f"/api/sessions/{session_id}/events") as response:
+        async for line in response.aiter_lines():
+            if not line.startswith("data:"):
+                continue
+            payload = json.loads(line[5:].strip())
+            events.append(payload)
+            if payload["type"] == "run_end":
+                break
+
+    types = [event["type"] for event in events]
+    results = [event for event in events if event["type"] == "tool_result"]
+    report.check(
+        "只读模式下写操作被拒绝且不触发审批",
+        "approval_required" not in types and bool(results) and results[0]["is_error"],
+        types,
+    )
+    report.check(
+        "拒绝理由回灌到工具结果",
+        bool(results) and "只读" in results[0]["content"],
+        results[:1],
+    )
+    report.check(
+        "文件确实没有被写入",
+        not (srv.WORKSPACE / "blocked-by-mode.txt").exists(),
+    )
+
+    detail = (await client.get(f"/api/sessions/{session_id}")).json()
+    report.check(
+        "会话记住最近一次权限模式",
+        detail.get("permission_mode") == "read_only",
+        detail.get("permission_mode"),
+    )
+
+    bad = await client.post(
+        f"/api/sessions/{session_id}/messages", json={"text": "x", "permission_mode": "nope"}
+    )
+    report.check("未知权限模式返回 400", bad.status_code == 400, bad.text)
+
+    trace = (await client.get(f"/api/sessions/{session_id}/trace")).json()
+    session_records = [
+        record for record in trace["runs"][0]["records"] if record["kind"] == "session"
+    ]
+    report.check(
+        "trace 记录本轮权限模式",
+        bool(session_records) and session_records[0].get("permission_mode") == "read_only",
+        session_records,
+    )
+
+    srv.ModelClient = lambda config: ScriptedModel(tool_then_answer())
+
+
 async def _cases(report: Report) -> None:
     srv.ModelClient = lambda config: ScriptedModel(tool_then_answer())
     async with running_server(srv.app) as base:
@@ -342,6 +422,7 @@ async def _cases(report: Report) -> None:
             await _replay_case(report, client, base)
             await _fork_case(report, client, base)
             await _trace_cases(report, client, session_id)
+            await _permission_mode_case(report, client)
             await _cancel_case(report, client, session_id)
 
 

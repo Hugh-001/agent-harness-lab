@@ -1,4 +1,4 @@
-import type { RunEvent, SessionDetail, SessionSummary, TraceResponse } from '@/types'
+import type { PermissionMode, RunEvent, SessionDetail, SessionSummary, TraceResponse } from '@/types'
 
 async function readError(response: Response): Promise<string> {
   try {
@@ -30,8 +30,11 @@ export const api = {
   listSessions: () => getJSON<SessionSummary[]>('/api/sessions'),
   createSession: () => postJSON<{ id: string }>('/api/sessions'),
   getSession: (id: string) => getJSON<SessionDetail>(`/api/sessions/${id}`),
-  sendMessage: (id: string, text: string) =>
-    postJSON<{ run_id: string }>(`/api/sessions/${id}/messages`, { text }),
+  sendMessage: (id: string, text: string, permissionMode?: PermissionMode) =>
+    postJSON<{ run_id: string; permission_mode: PermissionMode }>(
+      `/api/sessions/${id}/messages`,
+      { text, permission_mode: permissionMode },
+    ),
   approve: (runId: string, callId: string, approved: boolean, remember = false) =>
     postJSON<{ ok: boolean }>(`/api/runs/${runId}/approval`, {
       call_id: callId,

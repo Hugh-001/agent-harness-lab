@@ -2,7 +2,15 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 
 import { api, subscribe } from '@/lib/api'
 import { applyEvent, itemsFromMessages, uid } from '@/lib/events'
-import type { ChatItem, SessionSummary } from '@/types'
+import type { ChatItem, PermissionMode, SessionSummary } from '@/types'
+
+const MODE_KEY = 'agent-harness:mode'
+const MODES: PermissionMode[] = ['read_only', 'default', 'accept_edits', 'auto']
+
+const readMode = (): PermissionMode => {
+  const stored = localStorage.getItem(MODE_KEY)
+  return MODES.includes(stored as PermissionMode) ? (stored as PermissionMode) : 'default'
+}
 
 /**
  * 会话状态机：一次只挂一个会话、一个 run。
@@ -16,9 +24,18 @@ export function useChat() {
   const [running, setRunning] = useState(false)
   const [runId, setRunId] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
+  // 权限模式：本机偏好存 localStorage，打开会话时以会话记录的为准
+  const [mode, setModeState] = useState<PermissionMode>(readMode)
+  // 本轮运行的轮数与 token 汇总，来自 turn_start / turn_end 事件
+  const [stats, setStats] = useState({ turns: 0, tokens: 0 })
 
   const sessionRef = useRef<string | null>(null)
   const closer = useRef<(() => void) | null>(null)
+
+  const setMode = useCallback((next: PermissionMode) => {
+    setModeState(next)
+    localStorage.setItem(MODE_KEY, next)
+  }, [])
 
   const refresh = useCallback(async () => {
     try {
@@ -38,6 +55,12 @@ export function useChat() {
       detach()
       closer.current = subscribe(sid, after, (event) => {
         setItems((prev) => applyEvent(prev, event))
+        if (event.type === 'turn_start') {
+          setStats((prev) => ({ ...prev, turns: event.turn }))
+        } else if (event.type === 'turn_end') {
+          const tokens = event.usage?.total_tokens ?? 0
+          setStats((prev) => ({ ...prev, tokens: prev.tokens + tokens }))
+        }
         if (event.type === 'run_end') {
           setRunning(false)
           setRunId(null)
@@ -57,6 +80,8 @@ export function useChat() {
         sessionRef.current = id
         setSessionId(id)
         setTitle(detail.title || '新会话')
+        setMode(detail.permission_mode ?? 'default')
+        setStats({ turns: 0, tokens: 0 })
         const history = itemsFromMessages(detail.messages)
         const active = detail.active_run
         if (active && !active.done) {
@@ -87,7 +112,7 @@ export function useChat() {
         setError(String(exc))
       }
     },
-    [attach, detach],
+    [attach, detach, setMode],
   )
 
   const create = useCallback(async () => {
@@ -101,6 +126,7 @@ export function useChat() {
       setItems([])
       setRunning(false)
       setRunId(null)
+      setStats({ turns: 0, tokens: 0 })
       await refresh()
     } catch (exc) {
       setError(String(exc))
@@ -120,8 +146,10 @@ export function useChat() {
           setSessionId(sid)
           setTitle(content.slice(0, 40))
         }
-        const { run_id } = await api.sendMessage(sid, content)
+        const { run_id, permission_mode } = await api.sendMessage(sid, content, mode)
         setError(null)
+        setMode(permission_mode)
+        setStats({ turns: 0, tokens: 0 })
         setItems((prev) => [...prev, { kind: 'user', id: uid(), text: content }])
         setRunning(true)
         setRunId(run_id)
@@ -131,7 +159,7 @@ export function useChat() {
         setError(String(exc))
       }
     },
-    [attach, refresh, running],
+    [attach, refresh, running, mode, setMode],
   )
 
   const approve = useCallback(
@@ -233,6 +261,9 @@ export function useChat() {
     items,
     running,
     error,
+    mode,
+    setMode,
+    stats,
     dismissError: () => setError(null),
     refresh,
     open,

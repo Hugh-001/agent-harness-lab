@@ -31,6 +31,8 @@ from pydantic import BaseModel, Field
 from sse_starlette.sse import EventSourceResponse
 
 from harness import (
+    DEFAULT_MODE,
+    PERMISSION_MODES,
     Agent,
     ApprovalGate,
     ApprovalRequest,
@@ -55,6 +57,7 @@ from harness import (
     make_system_prompt,
     mcp_config_path,
     new_session_path,
+    normalize_mode,
     register_builtin,
     save_session,
     summary_enabled,
@@ -124,6 +127,8 @@ class RunState:
     events: list[dict[str, Any]] = field(default_factory=list)
     done: bool = False
     reason: str = ""
+    # 本轮生效的权限模式，前端刷新后靠它还原选择
+    mode: str = DEFAULT_MODE
     gate: ApprovalGate | None = None
     task: asyncio.Task[None] | None = None
     # 运行中插话的队列，由 _pump 在每轮开始前取走
@@ -169,6 +174,8 @@ class SessionRuntime:
     path: Path
     updated_at: float
     title: str = ""
+    # 最近一次运行用的权限模式，作为下一次的默认值
+    permission_mode: str = DEFAULT_MODE
     run: RunState | None = None
 
     @property
@@ -202,6 +209,7 @@ class SessionStore:
                 path=path,
                 updated_at=path.stat().st_mtime,
                 title=str(meta.get("title") or ""),
+                permission_mode=normalize_mode(meta.get("permission_mode")),
             )
 
     def create(self) -> SessionRuntime:
@@ -217,7 +225,11 @@ class SessionStore:
         # trace 是唯一事实来源，会话文件只留元信息与 trace 路径
         save_session(
             session.path,
-            {"title": session.title, "workspace": str(WORKSPACE)},
+            {
+                "title": session.title,
+                "workspace": str(WORKSPACE),
+                "permission_mode": session.permission_mode,
+            },
             context=session.context,
             trace=session.trace_path,
         )
@@ -290,6 +302,7 @@ async def _pump(
         model="replay" if model is not None else config.model,
         max_turns=MAX_TURNS,
         system_prompt=session.context.system_prompt,
+        permission_mode=run.mode,
     )
 
     async def on_request(request: ApprovalRequest) -> None:
@@ -304,7 +317,7 @@ async def _pump(
             }
         )
 
-    gate = ApprovalGate(on_request=on_request, timeout=APPROVAL_TIMEOUT)
+    gate = ApprovalGate(on_request=on_request, timeout=APPROVAL_TIMEOUT, mode=run.mode)
     run.gate = gate
 
     async def drain_pending() -> str | None:
@@ -364,6 +377,9 @@ async def _pump(
 
 class MessageIn(BaseModel):
     text: str = Field(min_length=1, description="用户这一轮输入")
+    permission_mode: str | None = Field(
+        default=None, description="本轮权限模式：read_only / default / accept_edits / auto"
+    )
 
 
 class ApprovalIn(BaseModel):
@@ -434,6 +450,7 @@ async def get_session(session_id: str) -> dict[str, Any]:
         "id": session.id,
         "title": session.title or "新会话",
         "updated_at": session.updated_at,
+        "permission_mode": session.permission_mode,
         "stats": asdict(session.context.stats()),
         "messages": session.context.to_dict()["messages"],
         "active_run": (
@@ -457,15 +474,19 @@ async def post_message(session_id: str, body: MessageIn) -> dict[str, Any]:
     text = body.text.strip()
     if not text:
         raise HTTPException(status_code=400, detail="消息不能为空")
+    if body.permission_mode is not None and body.permission_mode not in PERMISSION_MODES:
+        raise HTTPException(status_code=400, detail=f"未知的权限模式：{body.permission_mode}")
 
     # 用户消息由 Agent.run() 写进 Context，这里不要再加一次
     _derive_title(session, text)
+    mode = normalize_mode(body.permission_mode or session.permission_mode)
+    session.permission_mode = mode
     store.save(session)
 
-    run = RunState(id=uuid.uuid4().hex[:12], session_id=session_id)
+    run = RunState(id=uuid.uuid4().hex[:12], session_id=session_id, mode=mode)
     session.run = run
     run.task = asyncio.create_task(_pump(session, run, text))
-    return {"run_id": run.id, "session_id": session_id}
+    return {"run_id": run.id, "session_id": session_id, "permission_mode": mode}
 
 
 @app.get("/api/sessions/{session_id}/events")
@@ -532,7 +553,8 @@ async def replay_run(session_id: str, body: ReplayIn) -> dict[str, Any]:
     target.title = f"回放 {body.run_id[:8]}"
     target.context = _replay_context(replay)
 
-    run = RunState(id=uuid.uuid4().hex, session_id=target.id)
+    run = RunState(id=uuid.uuid4().hex, session_id=target.id, mode=session.permission_mode)
+    target.permission_mode = run.mode
     target.run = run
     run.task = asyncio.create_task(_pump(target, run, prompt, model=replay, context=target.context))
     return {"session_id": target.id, "run_id": run.id}
@@ -562,7 +584,8 @@ async def fork_run(session_id: str, body: ForkIn) -> dict[str, Any]:
     target.title = f"分叉 {body.run_id[:8]}"
     target.context = _replay_context(origin)
 
-    run = RunState(id=uuid.uuid4().hex, session_id=target.id)
+    run = RunState(id=uuid.uuid4().hex, session_id=target.id, mode=session.permission_mode)
+    target.permission_mode = run.mode
     target.run = run
     run.task = asyncio.create_task(_pump(target, run, prompt, context=target.context))
     return {"session_id": target.id, "run_id": run.id}

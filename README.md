@@ -55,7 +55,10 @@ OPENAI_API_KEY=sk-xxx
 ```bash
 .venv/bin/python cli.py                        # 交互模式
 .venv/bin/python cli.py "统计当前目录的代码行数"  # 单次任务
+.venv/bin/python cli.py --mode accept_edits    # 写文件自动放行，命令仍需确认
 ```
+
+交互模式里输入 `/mode read_only` 可以随时切换权限档位。
 
 ## 事件流
 
@@ -109,15 +112,33 @@ def write_file(args: WriteFileArgs) -> str: ...
 
 | 工具 | 锁 key | 效果 |
 |---|---|---|
-| `read_file` | 无 | 完全并行 |
+| `read_file` / `list_dir` / `glob` / `grep` / `web_fetch` / `todo_write` | 无 | 完全并行 |
 | `write_file` / `edit_file` | 解析后的绝对路径 | 同文件排队，不同文件并行 |
 | `bash` | `"shell"` | 命令之间串行（副作用无法静态判定） |
 
-内置四个工具：`bash`、`read_file`、`write_file`、`edit_file`。后三个限制在 workspace 内，越界直接拒绝；`edit_file` 要求 `old_string` 唯一匹配，避免误改。
+内置九个工具：
+
+| 工具 | 作用 | 约束 |
+|---|---|---|
+| `bash` | 执行 shell 命令，返回退出码与输出 | 默认 landlock 沙箱，超时 600s 内 |
+| `read_file` | 读文本文件，带行号 | 限制在 workspace 内 |
+| `write_file` | 创建或覆盖文件 | 限制在 workspace 内，返回 unified diff |
+| `edit_file` | 精确替换一段文本 | `old_string` 必须唯一，返回 unified diff |
+| `list_dir` | 列目录（目录带 `/`、文件带字节数） | 跳过 `.git`、`node_modules`、`.venv` 等，深度 ≤ 3 |
+| `glob` | 按通配符找文件，按 mtime 倒序 | 跳过依赖目录，默认上限 200 |
+| `grep` | 正则搜索内容，返回 `路径:行号: 内容` | 跳过二进制与 >1MB 文件，最多扫 2000 个文件 |
+| `todo_write` | 维护多步任务清单（全量覆盖） | 同时最多一个 `in_progress` |
+| `web_fetch` | 抓网页转纯文本（不执行 JS） | 只允许 http/https，拒绝内网地址 |
+
+`list_dir` / `glob` / `grep` 让模型不必再用 `bash` 拼 `find` / `grep`：输出受控、不会被依赖目录淹没，也不会因为一条命令写错就整轮失败。`todo_write` 是纯函数——清单就是那条工具结果，历史里自然带着，没有额外的状态要持久化。
+
+`edit_file` 和 `write_file` 现在返回 unified diff，界面按行着色显示增删，模型也能看到自己到底改了什么。
+
+`web_fetch` 做三件最基础的防护：只允许 `http`/`https`、解析后拒绝回环与私网地址（挡最常见的 SSRF）、内容截断到 `max_chars`。它**不执行 JS**，也不提供搜索——需要搜索引擎或登录态时，用 MCP 接一个现成的服务更合适。
 
 ### 审批
 
-`ToolRegistry(approve=...)` 是异步钩子，返回 `False` 时拒绝执行。拒绝不会中断循环，而是把"用户拒绝"作为工具结果回灌给模型，让模型自己换方案。
+`ToolRegistry(approve=...)` 是异步钩子，返回 `True` 放行、`False` 用通用文案拒绝、返回**字符串**则以该理由拒绝。拒绝不会中断循环，而是把理由作为工具结果回灌给模型，让模型自己换方案。
 
 谁来回填这个钩子由前端决定，harness 只提供两种现成实现：
 
@@ -126,15 +147,46 @@ def write_file(args: WriteFileArgs) -> str: ...
 | CLI | `cli.Approver` | 终端逐条 `y/n/a` |
 | Web | `harness.approval.ApprovalGate` | 把请求作为 SSE 事件发给浏览器，等 `POST` 回填；超时默认拒绝 |
 
-两边共享同一套策略（`harness/approval.py`）：`read_file` 免审，`bash` 命中 `rm -rf /`、`sudo`、`mkfs`、`dd if=` 等模式时标红危险，但最终仍由用户决定。CLI 交互不能复用 Future 版本（必须就地读键盘），策略却能复用，改规则只改一处。
+两边共享同一套判定（`harness/approval.py` 的 `decide()`）：`bash` 命中 `rm -rf /`、`sudo`、`mkfs`、`dd if=` 等模式时标红危险，但最终仍由用户决定。CLI 交互不能复用 Future 版本（必须就地读键盘），策略却能复用，改规则只改一处。
+
+### 权限模式
+
+四档模式，参考 Claude Code / Codex CLI 的分层。模式决定"放行 / 询问 / 拒绝"，只有询问才真正打断用户：
+
+| 模式 | 只读工具 | 写文件 | `bash` / MCP / 未知工具 |
+|---|---|---|---|
+| `read_only` | 放行 | 拒绝 | 拒绝 |
+| `default`（默认） | 放行 | 询问 | 询问 |
+| `accept_edits` | 放行 | 放行 | 询问 |
+| `auto` | 放行 | 放行 | 放行 |
+
+- 只读工具：`read_file`、`list_dir`、`glob`、`grep`、`web_fetch`；`todo_write` 无副作用，同样免审。
+- 拒绝时回灌的理由会说明"当前是只读模式，请切换模式后再试"，模型据此换方案而不是原地重试。
+- 入口：CLI `--mode`、交互里 `/mode accept_edits`、Web 顶栏下拉；也可用 `AGENT_PERMISSION_MODE` 设默认值。
+- 非法模式一律回落 `default`——拼错不该意外变成全放行。
+- 每轮的模式写进 trace 的 `session` 记录和会话元信息：刷新页面选择不丢，回放也能看出当时是什么档位。
 
 CLI 的行为：
 
 | 场景 | 行为 |
 |---|---|
-| `read_file` | 直接放行 |
-| 交互终端里的其余工具 | 逐条确认，`y` 允许 / `n` 拒绝 / `a` 本会话内该工具总是允许 |
-| 非交互（脚本、CI、管道） | 默认拒绝，需显式设置 `AGENT_AUTO_APPROVE=1` |
+| 只读工具 | 直接放行 |
+| `read_only` 模式下的写与执行 | 直接拒绝并回灌理由 |
+| 交互终端里需要确认的工具 | 逐条确认，`y` 允许 / `n` 拒绝 / `a` 本会话内该工具总是允许 |
+| 非交互（脚本、CI、管道） | 无法确认的一律拒绝，除非 `--mode auto` 或 `AGENT_AUTO_APPROVE=1` |
+
+## 项目记忆（AGENTS.md）
+
+启动时读取两份 `AGENTS.md` 拼进 system prompt：
+
+| 位置 | 用途 |
+|---|---|
+| `<workspace>/AGENTS.md` | 这个仓库的约定：怎么跑测试、目录结构、代码风格 |
+| `~/.agent-harness/AGENTS.md` | 跨项目偏好：回答语言、提交习惯 |
+
+单文件上限 8000 字符、合计 12000 字符，超出截断并标注；文件不存在就不加这段，不会给 prompt 塞噪音。CLI 与 Web 都走 `make_system_prompt()`，行为一致。
+
+Web 的会话在**新建时**读取，改完 AGENTS.md 需要新建会话才会生效（历史会话的 system prompt 已经写进 trace，不回改）。
 
 ## bash 沙箱
 
@@ -282,7 +334,7 @@ cd web/frontend && npm run build && cd -
 .venv/bin/uvicorn web.server:app --port 8000     # http://127.0.0.1:8000
 ```
 
-界面能力：流式输出（逐 token 追加）、Markdown 渲染与代码高亮、工具卡片（参数 / 结果 / 耗时 / 失败标红）、审批按钮（允许 / 拒绝 / 本会话总是允许）、运行中插话（补充指令插入当前任务）、明亮与黑暗主题（跟随系统，可手动切换并记忆）、会话列表与历史回放、运行轨迹面板（右侧可折叠）。
+界面能力：流式输出（逐 token 追加）、Markdown 渲染与代码高亮、工具卡片（参数 / 结果 / 耗时 / 失败标红，写文件显示 diff，todo 显示清单）、审批按钮（允许 / 拒绝 / 本会话总是允许）、权限模式切换（只读 / 需确认 / 接受编辑 / 全放行，随消息提交）、运行轮数与 token 统计、运行中插话（补充指令插入当前任务）、明亮与黑暗主题（跟随系统，可手动切换并记忆）、会话列表与历史回放、运行轨迹面板（右侧可折叠）、空状态示例任务。
 
 ### 接口
 
@@ -290,8 +342,8 @@ cd web/frontend && npm run build && cd -
 |---|---|---|
 | `GET` | `/api/sessions` | 会话列表 |
 | `POST` | `/api/sessions` | 新建会话 |
-| `GET` | `/api/sessions/{id}` | 历史消息 + 统计 + 是否有在跑的 run + 待确认的调用 |
-| `POST` | `/api/sessions/{id}/messages` | 提交一轮输入，立即返回 `run_id`（不阻塞） |
+| `GET` | `/api/sessions/{id}` | 历史消息 + 统计 + 是否有在跑的 run + 待确认的调用 + 最近一次权限模式 |
+| `POST` | `/api/sessions/{id}/messages` | 提交一轮输入，立即返回 `run_id`（不阻塞）；可带 `permission_mode` 覆盖本轮模式 |
 | `POST` | `/api/sessions/{id}/replay` | 在新会话里重放指定轮次（模型响应来自 trace） |
 | `POST` | `/api/sessions/{id}/fork` | 从某一轮之前分叉，改写输入后用真实模型重跑 |
 | `GET` | `/api/sessions/{id}/events` | SSE 事件流，`?after=<seq>` 从指定序号补发 |
@@ -364,8 +416,8 @@ cd web/frontend && npm run build && cd -
 
 | 文件 | 覆盖 |
 |---|---|
-| `tests/test_harness.py` | schema 生成、参数校验回灌、审批拒绝、按资源加锁（同文件不丢写 / 不同文件并行）、压缩后无孤立 tool 消息、会话往返、trace 落盘与回放错位检测、`ApprovalGate` 超时与 abort |
-| `tests/test_web.py` | 会话 CRUD、并发提交 409、SSE 事件顺序与 seq 连续、审批回填与重复回填 409、`after` 补发、取消后历史收尾、trace 按 run 分组与坏行容错 |
+| `tests/test_harness.py` | schema 生成、参数校验回灌、审批拒绝、按资源加锁（同文件不丢写 / 不同文件并行）、压缩后无孤立 tool 消息、会话往返、trace 落盘与回放错位检测、`ApprovalGate` 超时与 abort、九个内置工具的边界（跳过依赖目录 / 正则错误 / todo 校验 / diff 输出 / SSRF 拦截）、四档权限判定矩阵、AGENTS.md 注入与截断 |
+| `tests/test_web.py` | 会话 CRUD、并发提交 409、SSE 事件顺序与 seq 连续、审批回填与重复回填 409、`after` 补发、取消后历史收尾、trace 按 run 分组与坏行容错、按 run 覆盖权限模式（只读拒绝写操作、非法模式 400、trace 记录模式） |
 
 加用例就是在对应文件的 `_cases` 里写 `report.check(标题, 条件, detail)`：成功打 PASS，失败会把 detail 打出来，退出码非 0。
 
@@ -379,7 +431,8 @@ cd web/frontend && npm run build && cd -
 | `AGENT_WORKSPACE` | `.` | 工具可操作的根目录 |
 | `AGENT_MAX_TOKENS` | `32000` | 上下文预算 |
 | `AGENT_MAX_TURNS` | `24` | 单次请求最多几轮 |
-| `AGENT_AUTO_APPROVE` | 未设置 | 设为 `1` 时非交互环境放行所有工具 |
+| `AGENT_AUTO_APPROVE` | 未设置 | 设为 `1` 时默认模式升级为 `auto`（等价全放行，适合脚本） |
+| `AGENT_PERMISSION_MODE` | `default` | 权限模式默认值：`read_only` / `default` / `accept_edits` / `auto` |
 | `AGENT_INCLUDE_USAGE` | `1` | 设为 `0` 时不发送 `stream_options`（部分网关不认） |
 | `AGENT_TRACE_DIR` | `traces` | trace 输出目录；设置后即使不加 `--trace` 也会落盘 |
 | `AGENT_SESSION` | 无 | 默认会话文件路径，等价于 `--session` |
@@ -401,11 +454,18 @@ cd web/frontend && npm run build && cd -
 - **沙箱依赖内核**：Linux 需要 landlock（5.13+，本机 WSL2 6.6 实测 ABI 3）；macOS 没有这个机制，`auto` 会降级为不隔离并提示，需要隔离得换平台或上容器。
 - **回放会真实执行工具**：只有模型响应来自 trace，`bash`、写文件这些副作用是真的。审批会逐条拦，但回放一条包含危险命令的旧记录时，别顺手全部允许。
 - **历史依赖 trace 文件**：会话文件只存元信息，消息从 `traces/` 重建。删掉 trace 就等于删掉历史，`sessions/*.json` 里没有备份（这是"唯一事实来源"的代价，换来的是界面、回放、重建读的是同一份数据）。
+- **`web_fetch` 只抓首屏**：不执行 JS，SPA 站点可能只拿到空壳；没有搜索能力，需要搜索引擎或登录态请走 MCP。
+- **`grep` 有扫描上限**：跳过 >1MB 与二进制文件，最多扫 2000 个文件；超大仓库里可能漏结果，需要全量搜索时用 `bash` 调 ripgrep 更合适。
+- **`list_dir` / `glob` 跳过依赖目录**：`.git`、`node_modules`、`.venv` 等不参与列举与查找，想看这些目录得显式给路径。
+- **AGENTS.md 改动需要新建会话**：system prompt 在会话创建时固定并写进 trace，旧会话不会热更新。
+- **权限模式只约束工具调用**：`auto` 模式不再拦截任何工具，沙箱是最后一道防线（且只挡写）。
 
 ## 下一步
 
 1. 把真实 trace 收成 fixture：现在的用例用脚本模型覆盖协议与接口，还缺"真实模型那次的输入输出"这一层
 2. skill：本质是"系统提示词 + 一组工具"的组合包，等工具生态稳定后再抽
-3. 轨迹面板增强：点某条 `结果` 跳到对话里对应卡片（靠 `call_id` 对齐）
-4. 读隔离与网络出站管控：landlock 也能管 `READ_FILE`，配合白名单与网络命名空间，才能跑不可信任务
-5. MCP 增强：HTTP/SSE 传输、服务端推送的工具变更通知、resources 与 prompts 两类能力
+3. 子代理：独立上下文 + 独立工具集，把"翻代码"这类探索交给子任务，主会话只拿结论
+4. 会话管理：重命名、删除、搜索、导出 Markdown；现在只能新建和打开
+5. 轨迹面板增强：增量读取（只读新行）与"点结果跳到对应卡片"（靠 `call_id` 对齐）
+6. 读隔离与网络出站管控：landlock 也能管 `READ_FILE`，配合白名单与网络命名空间，才能跑不可信任务
+7. MCP 增强：HTTP/SSE 传输、服务端推送的工具变更通知、resources 与 prompts 两类能力

@@ -32,11 +32,16 @@ from harness import (
     TracedModel,
     TurnEnd,
     build_spec,
+    decide,
     landlock_abi,
+    load_instructions,
     load_session,
+    make_system_prompt,
+    normalize_mode,
     register_builtin,
     save_session,
 )
+from harness import config as harness_config
 
 from .helpers import Report, ScriptedModel, temp_dir
 
@@ -531,6 +536,198 @@ async def _replay_run_case(report: Report) -> None:
         report.check("不存在的 run 报错", True)
 
 
+async def _builtin_tools_case(report: Report) -> None:
+    """新增内置工具：列举、查找、搜索、todo、抓网页与 diff 输出。"""
+    root = temp_dir("harness-tools-")
+    (root / "src").mkdir()
+    (root / "src" / "app.py").write_text("def hello():\n    return 'hi'\n", encoding="utf-8")
+    (root / "README.md").write_text("# demo\nhello world\n", encoding="utf-8")
+    (root / "node_modules").mkdir()
+    (root / "node_modules" / "lib.js").write_text("hello\n", encoding="utf-8")
+
+    registry = ToolRegistry()
+    register_builtin(registry, root)
+
+    listing = await registry.execute(ToolCall("t1", "list_dir", {"path": ".", "depth": 2}))
+    report.check(
+        "list_dir 递归列举并跳过依赖目录",
+        "src/" in listing.content
+        and "app.py" in listing.content
+        and "README.md" in listing.content
+        and "node_modules" not in listing.content,
+        listing.content,
+    )
+
+    found = await registry.execute(ToolCall("t2", "glob", {"pattern": "**/*.py"}))
+    report.check(
+        "glob 命中目标文件且跳过 node_modules",
+        "src/app.py" in found.content and "lib.js" not in found.content,
+        found.content,
+    )
+
+    hits = await registry.execute(ToolCall("t3", "grep", {"pattern": "hello", "path": "."}))
+    report.check(
+        "grep 返回 路径:行号: 内容",
+        "README.md:2: hello world" in hits.content and "lib.js" not in hits.content,
+        hits.content,
+    )
+
+    bad_regex = await registry.execute(ToolCall("t4", "grep", {"pattern": "("}))
+    report.check("非法正则作为错误信息回灌", "正则" in bad_regex.content, bad_regex.content)
+
+    todos = await registry.execute(
+        ToolCall(
+            "t5",
+            "todo_write",
+            {
+                "todos": [
+                    {"content": "读代码", "status": "completed"},
+                    {"content": "改代码", "status": "in_progress"},
+                ]
+            },
+        )
+    )
+    report.check(
+        "todo_write 渲染清单与进度",
+        "[x] 1. 读代码" in todos.content
+        and "[~] 2. 改代码" in todos.content
+        and "1/2 完成" in todos.content,
+        todos.content,
+    )
+
+    two_running = await registry.execute(
+        ToolCall(
+            "t6",
+            "todo_write",
+            {
+                "todos": [
+                    {"content": "a", "status": "in_progress"},
+                    {"content": "b", "status": "in_progress"},
+                ]
+            },
+        )
+    )
+    report.check("todo_write 拒绝多个进行中", "只能有一个" in two_running.content, two_running.content)
+
+    edited = await registry.execute(
+        ToolCall(
+            "t7",
+            "edit_file",
+            {"path": "src/app.py", "old_string": "return 'hi'", "new_string": "return 'hello'"},
+        )
+    )
+    report.check(
+        "edit_file 返回 unified diff",
+        "@@" in edited.content and "+    return 'hello'" in edited.content,
+        edited.content,
+    )
+
+    written = await registry.execute(
+        ToolCall("t8", "write_file", {"path": "notes.txt", "content": "第一行\n"})
+    )
+    report.check(
+        "write_file 新文件也给出 diff",
+        "notes.txt" in written.content and "+第一行" in written.content,
+        written.content,
+    )
+
+    # web_fetch 不联网也要能挡住内网地址与非法协议
+    blocked = await registry.execute(ToolCall("t9", "web_fetch", {"url": "http://127.0.0.1:8000/"}))
+    report.check("web_fetch 拒绝内网地址", blocked.is_error and "内网" in blocked.content, blocked.content)
+
+    scheme = await registry.execute(ToolCall("t10", "web_fetch", {"url": "file:///etc/passwd"}))
+    report.check("web_fetch 拒绝非 http 协议", scheme.is_error and "http" in scheme.content, scheme.content)
+
+
+async def _permission_case(report: Report) -> None:
+    """四档权限模式：判定矩阵、只读回灌、接受编辑放行、命令仍需确认。"""
+    cases = {
+        ("read_only", "read_file"): "allow",
+        ("read_only", "glob"): "allow",
+        ("read_only", "web_fetch"): "allow",
+        ("read_only", "write_file"): "deny",
+        ("read_only", "bash"): "deny",
+        ("default", "write_file"): "ask",
+        ("default", "bash"): "ask",
+        ("default", "todo_write"): "allow",
+        ("accept_edits", "edit_file"): "allow",
+        ("accept_edits", "bash"): "ask",
+        ("auto", "bash"): "allow",
+        ("default", "mcp__fs__read"): "ask",
+    }
+    wrong = [
+        f"{mode}/{name} -> {decide(mode, ToolCall('c', name, {}))}（期望 {want}）"
+        for (mode, name), want in cases.items()
+        if decide(mode, ToolCall("c", name, {})) != want
+    ]
+    report.check("权限模式判定矩阵", not wrong, wrong)
+    report.check(
+        "非法模式回落到 default",
+        normalize_mode("nope") == "default" and normalize_mode(None) == "default",
+    )
+
+    readonly = ToolRegistry(approve=ApprovalGate(mode="read_only"))
+    register_builtin(readonly, temp_dir("harness-readonly-"))
+    denied = await readonly.execute(ToolCall("p1", "write_file", {"path": "x.txt", "content": "x"}))
+    report.check(
+        "只读模式拒绝写文件并回灌理由",
+        denied.is_error and "只读" in denied.content,
+        denied.content,
+    )
+
+    root = temp_dir("harness-perm-")
+    accept = ToolRegistry(approve=ApprovalGate(mode="accept_edits"))
+    register_builtin(accept, root)
+    allowed = await accept.execute(ToolCall("p2", "write_file", {"path": "a.txt", "content": "ok"}))
+    report.check(
+        "接受编辑模式下写文件不询问",
+        not allowed.is_error and (root / "a.txt").exists(),
+        allowed.content,
+    )
+
+    requested: list = []
+    gate = ApprovalGate(
+        on_request=lambda request: requested.append(request), timeout=0.05, mode="accept_edits"
+    )
+    edit_ok = await gate(ToolCall("p3", "edit_file", {"path": "a.txt"}))
+    bash_result = await gate(ToolCall("p4", "bash", {"command": "ls"}))
+    report.check(
+        "接受编辑模式下命令仍需确认（超时按拒绝）",
+        edit_ok is True and bash_result is False and [item.name for item in requested] == ["bash"],
+        (edit_ok, bash_result, [item.name for item in requested]),
+    )
+
+
+def _instructions_case(report: Report) -> None:
+    """AGENTS.md：项目级与用户级都注入，超长截断，没有就不加噪音。"""
+    original = harness_config.USER_INSTRUCTION_FILE
+    try:
+        root = temp_dir("harness-memory-")
+        (root / "AGENTS.md").write_text("测试命令：python -m tests.run\n", encoding="utf-8")
+        harness_config.USER_INSTRUCTION_FILE = Path("/nonexistent/AGENTS.md")
+
+        prompt = make_system_prompt(root)
+        report.check(
+            "项目级 AGENTS.md 注入系统提示词",
+            "项目约定" in prompt and "python -m tests.run" in prompt,
+            prompt,
+        )
+
+        (root / "AGENTS.md").write_text("x" * 9000, encoding="utf-8")
+        loaded = load_instructions(root)
+        report.check("AGENTS.md 超长被截断", len(loaded) < 9000 and "已截断" in loaded, len(loaded))
+
+        empty = temp_dir("harness-nomem-")
+        report.check("没有 AGENTS.md 时不加噪音", "项目约定" not in make_system_prompt(empty))
+
+        user_file = temp_dir("harness-user-mem-") / "AGENTS.md"
+        user_file.write_text("用户偏好：回答简短", encoding="utf-8")
+        harness_config.USER_INSTRUCTION_FILE = user_file
+        report.check("用户级 AGENTS.md 也生效", "回答简短" in make_system_prompt(empty))
+    finally:
+        harness_config.USER_INSTRUCTION_FILE = original
+
+
 async def _cases(report: Report) -> None:
     await _tools_case(report)
     await _lock_case(report)
@@ -542,6 +739,9 @@ async def _cases(report: Report) -> None:
     await _trace_case(report)
     await _replay_run_case(report)
     await _gate_case(report)
+    await _builtin_tools_case(report)
+    await _permission_case(report)
+    _instructions_case(report)
     await _sandbox_case(report)
 
 

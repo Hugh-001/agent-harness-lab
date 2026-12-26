@@ -14,17 +14,59 @@ import asyncio
 import inspect
 import re
 from dataclasses import dataclass
-from typing import Any, Callable
+from typing import Any, Callable, Literal
 
 from .protocol import ToolCall
 
-# 只读工具不需要打断用户
-SAFE_TOOLS = frozenset({"read_file"})
+# 只读工具：只读文件系统或网络，任何权限模式下都直接放行
+READ_ONLY_TOOLS = frozenset({"read_file", "list_dir", "glob", "grep", "web_fetch"})
+
+# 无副作用工具：只读 + 纯状态类（todo 清单），不需要打断用户
+SAFE_TOOLS = READ_ONLY_TOOLS | {"todo_write"}
+
+# 会写文件的工具：accept_edits 模式下放行，bash 仍需确认
+FILE_WRITE_TOOLS = frozenset({"write_file", "edit_file"})
+
+PermissionMode = Literal["read_only", "default", "accept_edits", "auto"]
+PERMISSION_MODES: tuple[str, ...] = ("read_only", "default", "accept_edits", "auto")
+DEFAULT_MODE = "default"
+
+# allow：直接执行；ask：交给前端确认；deny：拒绝并把理由回灌给模型
+Decision = Literal["allow", "ask", "deny"]
 
 # 命中这些模式的 bash 命令在审批时标红，但仍然由用户决定
 DANGEROUS_PATTERN = re.compile(
     r"rm\s+(-\w+\s+)*/|sudo\b|mkfs\b|dd\s+if=|>\s*/dev/sd|:\s*\(\s*\)\s*\{"
 )
+
+
+def normalize_mode(value: str | None) -> str:
+    """非法或未设置的模式一律回落 default，避免拼错就意外变成全放行。"""
+    return value if value in PERMISSION_MODES else DEFAULT_MODE
+
+
+def decide(mode: str, call: ToolCall) -> Decision:
+    """四档权限的唯一判定入口，CLI 与 Web 共用，改规则只改这里。"""
+    mode = normalize_mode(mode)
+    if mode == "auto":
+        return "allow"
+    if call.name in SAFE_TOOLS:
+        return "allow"
+    if mode == "read_only":
+        return "deny"
+    if mode == "accept_edits" and call.name in FILE_WRITE_TOOLS:
+        return "allow"
+    return "ask"
+
+
+def deny_message(mode: str) -> str:
+    """拒绝理由会作为工具结果回灌，模型据此换方案而不是原地重试。"""
+    if normalize_mode(mode) == "read_only":
+        return (
+            "执行被拒绝：当前为只读模式，只能读取文件。"
+            "请让用户切换到「需要确认」或「自动接受编辑」后再试。"
+        )
+    return "执行被拒绝：当前权限模式不允许该操作。"
 
 
 def is_dangerous(call: ToolCall) -> bool:
@@ -47,6 +89,7 @@ class ApprovalRequest:
 class ApprovalGate:
     """基于 Future 的审批：请求发出去，等前端 resolve() 回填。
 
+    - 模式决定"放行 / 询问 / 拒绝"，询问之后的交互才由前端负责
     - 超时按拒绝处理：用户关掉页面后 run 不能永久挂住
     - abort() 在取消 run 时调用，一次性释放所有等待中的确认
     - remember=True 表示"本会话内该工具总是允许"
@@ -56,17 +99,25 @@ class ApprovalGate:
         self,
         on_request: Callable[[ApprovalRequest], Any] | None = None,
         timeout: float = 300.0,
-        always_allow: frozenset[str] | set[str] = SAFE_TOOLS,
+        mode: str = DEFAULT_MODE,
+        always_allow: frozenset[str] | set[str] | None = None,
     ) -> None:
         self.on_request = on_request
         self.timeout = timeout
-        self.always_allow = set(always_allow)
+        self.mode = normalize_mode(mode)
+        # 显式传入集合时叠加在模式之上，便于测试与特殊入口
+        self.always_allow = set(always_allow or ())
         self._remembered: set[str] = set()
         self._pending: dict[str, tuple[asyncio.Future[bool], str]] = {}
 
-    async def __call__(self, call: ToolCall) -> bool:
+    async def __call__(self, call: ToolCall) -> bool | str:
         if call.name in self.always_allow or call.name in self._remembered:
             return True
+        verdict = decide(self.mode, call)
+        if verdict == "allow":
+            return True
+        if verdict == "deny":
+            return deny_message(self.mode)
         if self.on_request is None:
             # 没有任何接管方，就没人能确认——按拒绝处理而不是悄悄放行
             return False
@@ -117,4 +168,16 @@ class ApprovalGate:
         return list(self._pending)
 
 
-__all__ = ["ApprovalGate", "ApprovalRequest", "SAFE_TOOLS", "is_dangerous"]
+__all__ = [
+    "ApprovalGate",
+    "ApprovalRequest",
+    "DEFAULT_MODE",
+    "FILE_WRITE_TOOLS",
+    "PERMISSION_MODES",
+    "READ_ONLY_TOOLS",
+    "SAFE_TOOLS",
+    "decide",
+    "deny_message",
+    "is_dangerous",
+    "normalize_mode",
+]
