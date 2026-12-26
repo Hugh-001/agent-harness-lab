@@ -41,4 +41,9 @@ def make_system_prompt(workspace: str | Path) -> str:
     )
 
 
-__all__ = ["build_model_config", "load_env", "make_system_prompt"]
+def summary_enabled() -> bool:
+    """上下文超预算时要不要调模型做摘要。关掉就只做截断，省一次调用。"""
+    return os.environ.get("AGENT_SUMMARIZE", "1") != "0"
+
+
+__all__ = ["build_model_config", "load_env", "make_system_prompt", "summary_enabled"]

@@ -2,7 +2,7 @@
 
 from .agent import DEFAULT_SYSTEM_PROMPT, Agent
 from .approval import SAFE_TOOLS, ApprovalGate, ApprovalRequest, is_dangerous
-from .config import build_model_config, load_env, make_system_prompt
+from .config import build_model_config, load_env, make_system_prompt, summary_enabled
 from .context import Context, ContextStats, estimate_tokens
 from .model import ModelClient, ModelConfig, ModelError
 from .protocol import (
@@ -20,9 +20,10 @@ from .protocol import (
     TurnEnd,
     TurnStart,
 )
+from .sandbox import SandboxConfig, landlock_abi
+from .session import SessionError, load_session, new_session_path, save_session
 from .tools import ToolRegistry, build_spec, register_builtin
 from .trace import ReplayModel, Trace, TracedAgent, TracedModel, new_trace_path
-from .session import SessionError, load_session, new_session_path, save_session
 
 __all__ = [
     "Agent",
@@ -41,6 +42,7 @@ __all__ = [
     "ModelResponse",
     "ReplayModel",
     "SAFE_TOOLS",
+    "SandboxConfig",
     "SessionError",
     "TextDelta",
     "ToolCall",
@@ -58,6 +60,7 @@ __all__ = [
     "build_spec",
     "estimate_tokens",
     "is_dangerous",
+    "landlock_abi",
     "load_env",
     "load_session",
     "make_system_prompt",
@@ -65,4 +68,5 @@ __all__ = [
     "new_trace_path",
     "register_builtin",
     "save_session",
+    "summary_enabled",
 ]

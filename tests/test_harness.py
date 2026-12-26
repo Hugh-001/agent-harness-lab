@@ -6,7 +6,10 @@
 from __future__ import annotations
 
 import asyncio
+import shutil
+import tempfile
 import time
+from pathlib import Path
 
 from pydantic import BaseModel, Field
 
@@ -17,6 +20,7 @@ from harness import (
     ErrorEvent,
     Message,
     ReplayModel,
+    SandboxConfig,
     SessionError,
     TextDelta,
     ToolCall,
@@ -25,8 +29,11 @@ from harness import (
     Trace,
     TracedAgent,
     TracedModel,
+    TurnEnd,
     build_spec,
+    landlock_abi,
     load_session,
+    register_builtin,
     save_session,
 )
 
@@ -80,7 +87,7 @@ async def _tools_case(report: Report) -> None:
     unknown = await registry.execute(ToolCall("c2", "nope", {}))
     report.check("未知工具直接报错", unknown.is_error and "nope" in unknown.content, unknown.content)
 
-    async def deny(call: ToolCall) -> bool:
+    async def deny(_call: ToolCall) -> bool:
         return False
 
     denied = ToolRegistry(approve=deny)
@@ -133,7 +140,7 @@ async def _context_case(report: Report) -> None:
     for index in range(12):
         context.add(Message.user(f"问题 {index} " + "x" * 40))
         context.add(Message.assistant("好的", [ToolCall(f"c{index}", "bash", {"command": "ls"})]))
-        context.add(Message.tool(ToolResult(f"c{index}", "bash", "y" * 200)))
+        context.add(Message.tool(ToolResult(f"c{index}", "bash", f"HEAD{index}-" + "y" * 200 + f"-TAIL{index}")))
 
     before = context.tokens()
     context.compact()
@@ -149,9 +156,52 @@ async def _context_case(report: Report) -> None:
         ),
         [message.role for message in context.messages],
     )
+
+    kept = [message.content for message in context.messages if message.role == "tool"]
     report.check(
-        "旧工具结果被截断成摘要",
-        any("工具结果已压缩" in message.content for message in context.messages if message.role == "tool"),
+        "工具结果保留头尾、省略中间",
+        bool(kept)
+        and all("中间省略" in text for text in kept)
+        and any(text.startswith("HEAD") for text in kept)
+        and any("-TAIL" in text.split("中间省略")[-1] for text in kept),
+        kept[:2],
+    )
+
+
+async def _summary_case(report: Report) -> None:
+    """超预算时先用模型摘要早期对话，而不是直接丢掉。"""
+    steps = [
+        {"text": "摘要：目标是统计代码行数；已确认 cli.py 有 302 行；下一步汇总输出。"},
+        {"text": "根据摘要，任务完成了。"},
+    ]
+    # 预算压到很小：摘要写回后仍超预算，会继续走"丢弃"，用来验证摘要不会被自己删掉
+    context = Context(system_prompt="你是测试 agent", max_tokens=60, keep_recent=4)
+    for index in range(10):
+        context.add(Message.user(f"问题 {index} " + "x" * 30))
+        context.add(Message.assistant("好的", [ToolCall(f"c{index}", "bash", {"command": "ls"})]))
+        context.add(Message.tool(ToolResult(f"c{index}", "bash", "y" * 120)))
+
+    agent = Agent(model=ScriptedModel(steps), tools=ToolRegistry(), context=context, max_turns=2)
+    events = [event async for event in agent.run("继续")]
+
+    messages = context.messages
+    report.check(
+        "超预算时优先摘要",
+        context.summaries == 1 and any("cli.py 有 302 行" in message.content for message in messages),
+        [message.role for message in messages],
+    )
+    report.check("摘要替换了早期消息", len(messages) < 31, len(messages))
+    report.check(
+        "摘要后没有孤立 tool 消息",
+        all(
+            message.role != "tool" or (index > 0 and messages[index - 1].role == "assistant")
+            for index, message in enumerate(messages)
+        ),
+        [message.role for message in messages],
+    )
+    report.check(
+        "摘要后主流程照常结束",
+        any(isinstance(event, TurnEnd) and event.reason == "assistant" for event in events),
     )
 
 
@@ -254,13 +304,63 @@ async def _gate_case(report: Report) -> None:
     report.check("abort 释放等待中的确认", await waiting is False)
 
 
+async def _sandbox_case(report: Report) -> None:
+    """bash 只能写工作目录和 /tmp，越界写/删必须被内核拒绝。"""
+    if landlock_abi() <= 0:
+        print("  SKIP 沙箱用例（当前内核对 landlock 支持不足）")
+        return
+
+    # workspace 放在家目录：/tmp 本身可写，拿它当 workspace 会掩盖越界写入
+    root = Path(tempfile.mkdtemp(prefix="harness-sandbox-", dir=str(Path.home())))
+    probe = Path.home() / "harness-sandbox-probe.txt"
+    victim = Path.home() / "harness-sandbox-victim.txt"
+    victim.write_text("keep", encoding="utf-8")
+
+    registry = ToolRegistry()
+    register_builtin(registry, root, sandbox=SandboxConfig(mode="on"))
+    try:
+        inside = await registry.execute(
+            ToolCall("s1", "bash", {"command": "echo ok > inside.txt && cat inside.txt"})
+        )
+        report.check("沙箱内可写工作目录", "ok" in inside.content and not inside.is_error, inside.content)
+
+        outside = await registry.execute(ToolCall("s2", "bash", {"command": f"echo bad > {probe}"}))
+        report.check(
+            "沙箱外写被内核拒绝",
+            "Permission denied" in outside.content and not probe.exists(),
+            outside.content,
+        )
+
+        removed = await registry.execute(ToolCall("s3", "bash", {"command": f"rm -f {victim} && echo removed"}))
+        report.check("沙箱外删除被内核拒绝", victim.exists() and "removed" not in removed.content, removed.content)
+
+        read = await registry.execute(ToolCall("s4", "bash", {"command": "cat /etc/hostname"}))
+        report.check("沙箱内仍可读系统文件", "退出码：0" in read.content, read.content)
+
+        tmp = await registry.execute(
+            ToolCall(
+                "s5",
+                "bash",
+                {"command": "echo t > /tmp/harness-sandbox-probe.txt && cat /tmp/harness-sandbox-probe.txt"},
+            )
+        )
+        report.check("沙箱允许写 /tmp", "t" in tmp.content and not tmp.is_error, tmp.content)
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+        probe.unlink(missing_ok=True)
+        victim.unlink(missing_ok=True)
+        Path("/tmp/harness-sandbox-probe.txt").unlink(missing_ok=True)
+
+
 async def _cases(report: Report) -> None:
     await _tools_case(report)
     await _lock_case(report)
     await _context_case(report)
+    await _summary_case(report)
     await _session_case(report)
     await _trace_case(report)
     await _gate_case(report)
+    await _sandbox_case(report)
 
 
 def run(report: Report) -> None:

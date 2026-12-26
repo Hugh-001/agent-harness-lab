@@ -1,6 +1,9 @@
 openai>=1.40,<4
 pydantic>=2.6,<3
 
+# 可选：装了 tiktoken 就用精确 token 计量，没装自动退回字符估算
+# tiktoken>=0.7
+
 # Web UI（只跑 CLI 时可以不装）
 fastapi>=0.110
 uvicorn>=0.29

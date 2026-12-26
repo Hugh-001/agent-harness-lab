@@ -28,6 +28,7 @@ from typing import Any, Awaitable, Callable
 from pydantic import BaseModel, Field, ValidationError
 
 from .protocol import ToolCall, ToolResult, ToolSpec
+from .sandbox import SandboxConfig
 
 
 def _args_model(fn: Callable[..., Any]) -> type[BaseModel] | None:
@@ -199,7 +200,10 @@ def _elapsed_ms(started: float) -> int:
 
 
 class BashArgs(BaseModel):
-    """在 workspace 目录执行 shell 命令，返回退出码与输出。"""
+    """在工作目录执行 shell 命令，返回退出码与输出。
+
+    默认在 landlock 沙箱内运行：只能写工作目录和 /tmp，读和执行不受限。
+    """
 
     command: str = Field(description="要执行的 shell 命令")
     timeout: int = Field(default=120, ge=1, le=600, description="超时秒数，默认 120")
@@ -228,9 +232,18 @@ class EditFileArgs(BaseModel):
     new_string: str = Field(description="替换后的文本")
 
 
-def register_builtin(registry: ToolRegistry, workspace: str | Path) -> None:
-    """注册 v0 内置工具：bash + 文件读写改。全部限制在 workspace 内。"""
+def register_builtin(
+    registry: ToolRegistry,
+    workspace: str | Path,
+    sandbox: "SandboxConfig | None" = None,
+) -> None:
+    """注册 v0 内置工具：bash + 文件读写改。全部限制在 workspace 内。
+
+    bash 默认套 landlock 沙箱（`AGENT_SANDBOX=on/auto/off`）；
+    文件工具靠 resolve() 做路径校验，不需要沙箱。
+    """
     root = Path(workspace).expanduser().resolve()
+    sandbox = sandbox or SandboxConfig.from_env()
 
     def resolve(path: str) -> Path:
         target = Path(path).expanduser()
@@ -248,9 +261,9 @@ def register_builtin(registry: ToolRegistry, workspace: str | Path) -> None:
 
     @registry.register(lock=lambda args: "shell")
     def bash(args: BashArgs) -> str:
+        argv, note = sandbox.wrap(args.command, root)
         proc = subprocess.run(
-            args.command,
-            shell=True,
+            argv,
             cwd=root,
             capture_output=True,
             text=True,
@@ -263,6 +276,9 @@ def register_builtin(registry: ToolRegistry, workspace: str | Path) -> None:
             parts.append(f"stderr:\n{proc.stderr.rstrip()}")
         if not proc.stdout and not proc.stderr:
             parts.append("（无输出）")
+        # 本该隔离却没隔离时必须说清楚，不能让模型和用户以为跑在沙箱里
+        if note:
+            parts.append(note)
         return "\n".join(parts)
 
     @registry.register

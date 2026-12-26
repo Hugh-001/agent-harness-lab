@@ -52,6 +52,7 @@ from harness import (
     new_session_path,
     register_builtin,
     save_session,
+    summary_enabled,
 )
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -278,6 +279,7 @@ async def _pump(session: SessionRuntime, run: RunState, prompt: str) -> None:
         tools=registry,
         context=session.context,
         max_turns=MAX_TURNS,
+        summarize=summary_enabled(),
     )
     traced = TracedAgent(agent, trace)
 

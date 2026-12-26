@@ -43,6 +43,7 @@ from harness import (
     new_trace_path,
     register_builtin,
     save_session,
+    summary_enabled,
 )
 
 DIM, BOLD, RED, YELLOW, CYAN, RESET = (
@@ -121,6 +122,7 @@ def build_agent(
         tools=registry,
         context=ctx,
         max_turns=int(os.environ.get("AGENT_MAX_TURNS", "24")),
+        summarize=summary_enabled(),
     )
 
 

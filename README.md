@@ -26,7 +26,8 @@
 | `harness/model.py` | openai SDK 调用、消息编码、`tool_calls` 增量拼接、异常归一化 | 循环控制、工具执行、上下文裁剪 |
 | `harness/tools.py` | pydantic schema、注册表、审批、超时、截断、内置工具 | 模型调用 |
 | `harness/approval.py` | 审批策略（免审白名单、危险命令）与 Future 版审批闸门 | provider 字段、渲染 |
-| `harness/context.py` | 历史容器、token 估算、三级压缩 | 循环逻辑 |
+| `harness/sandbox.py` | landlock 规则：bash 只能写工作目录与 `/tmp` | 沙箱实现细节 |
+| `harness/context.py` | 历史容器、token 计量、摘要切分、三级压缩 | 循环逻辑 |
 | `harness/agent.py` | 循环、停止条件、并行调度、中断收尾、yield 事件 | print、provider 格式 |
 | `harness/trace.py` | JSONL 落盘、模型/事件包装、离线回放 | 业务逻辑、网络调用 |
 | `harness/session.py` | 会话快照读写：JSON 序列化 + 原子替换 | 循环逻辑、网络调用 |
@@ -134,15 +135,44 @@ CLI 的行为：
 | 交互终端里的其余工具 | 逐条确认，`y` 允许 / `n` 拒绝 / `a` 本会话内该工具总是允许 |
 | 非交互（脚本、CI、管道） | 默认拒绝，需显式设置 `AGENT_AUTO_APPROVE=1` |
 
+## bash 沙箱
+
+`bash` 默认在 **landlock** 沙箱里执行：只能写工作目录和 `/tmp`，读与执行不受限。改 `/etc`、删家目录、`curl | sh` 写系统路径都会被内核直接拒绝（`Permission denied`），不依赖模型自觉，也不依赖你点了几次"允许"。
+
+```
+AGENT_SANDBOX=auto   # 默认：能隔离就隔离
+AGENT_SANDBOX=on     # 必须有沙箱，不支持就拒绝执行 bash
+AGENT_SANDBOX=off    # 明确不隔离
+```
+
+为什么是 landlock 而不是 mount namespace / bwrap：普通用户的 user namespace 里不允许把父命名空间的挂载 bind 到新位置，构造"只读根"会直接 `EINVAL`（本机 WSL2 实测），bwrap 同样受这个限制。landlock 是内核 LSM，不需要 root、不需要 namespace，按路径直接放行/拒绝写操作。
+
+实现上分两个文件：`harness/sandbox.py` 负责规则与判据，`harness/sandbox_exec.py` 是子进程入口——先给自己挂上规则，再 `execvp` 换成真正的命令。不用 `preexec_fn`：fork 之后只允许 async-signal-safe 调用，在里面打系统调用属于踩线。
+
+| 行为 | 结果 |
+|---|---|
+| 写工作目录、`/tmp`、`/dev/shm` | 允许 |
+| 写 `~/xxx`、`/etc/*`、`/usr/*` | 拒绝（内核层） |
+| 删除工作目录外的文件 | 拒绝 |
+| 读任意文件、执行系统命令 | 允许（否则 `ls`、`python` 都跑不了） |
+| landlock 不可用（旧内核 / macOS） | `auto` 照常执行并在结果里明确提示"未隔离"；`on` 直接拒绝 |
+
+沙箱上线时故意留了这句提示：本该隔离却没隔离，必须让模型和用户都看见，而不是静默裸跑。
+
 ## 上下文压缩
 
-`context.py` 三级收敛，每一步都只在前一步不够时才触发：
+超预算时先**摘要**，压不下去才**丢弃**——顺序决定模型会不会失忆：
 
-1. 旧的工具结果截断成摘要（保留消息结构）
-2. 按"完整单元"从最早处丢弃（assistant 与它的全部 tool 结果一起丢，避免孤立 tool 消息）
-3. 极端情况下连最近的工具结果也截断
+1. **摘要**：`Agent` 把"system 与最近 8 条之外"的早期对话交给模型，压成"目标 / 已确认事实 / 已完成 / 未完成"四段，替换成一条 `[上下文摘要]`。这次调用会照常写进 trace，回放时顺序一致；失败（网络、额度）只是少一次优化，不打断本轮。
+2. **截断**：旧的工具结果保留头尾、省略中间——只留开头会恰好切掉命令输出的末尾，而报错和结论通常在那里。
+3. **丢弃**：仍超预算则按"完整单元"从最早处丢（assistant 与它的全部 tool 结果一起丢，避免孤立 tool 消息），并插入 `[上下文压缩]` 标记。
+4. **兜底**：极端情况（单条请求本身吃满预算）下连最近的工具结果也截断，保证收敛。
 
-被丢弃时插入一条 `[上下文压缩]` 标记，让模型知道历史不完整。
+切分点始终对齐"完整单元"：开头不会是孤立 `tool` 消息，结尾不会把带工具调用的 assistant 和它的结果拆开。
+
+不想为摘要多付一次模型调用时，`AGENT_SUMMARIZE=0` 直接走截断。
+
+token 计量优先用 `tiktoken`（`pip install tiktoken`，可选）：装了就是精确值，没装或取不到编码表自动退回字符估算，不影响运行。
 
 ## 中断处理
 
@@ -302,21 +332,23 @@ cd web/frontend && npm run build && cd -
 | `AGENT_WEB_SESSIONS` | `sessions` | Web 会话快照目录 |
 | `AGENT_WEB_PORT` | `8000` | `python -m web.server` 时的监听端口 |
 | `AGENT_APPROVAL_TIMEOUT` | `300` | Web 审批超时秒数，超时按拒绝处理 |
+| `AGENT_SUMMARIZE` | `1` | 设为 `0` 时上下文超预算直接截断，不调用模型做摘要 |
+| `AGENT_SANDBOX` | `auto` | bash 隔离策略：`on` 必须有沙箱、`auto` 能用就用、`off` 不隔离 |
 
 ## 已知限制
 
-- **没有沙箱**：`bash` 可以逃出 workspace。文件工具做了路径守卫，但 shell 没有，接生产前必须补 bwrap / docker 或命令白名单。
-- **`bash` 与文件工具不互斥**：`bash` 之间会串行，但它与 `write_file` 打同一文件时没有锁保护——shell 的副作用无法静态判定，彻底解决需要沙箱或文件变更检测。
-- **token 估算靠字符数**：中日韩字符按 1 token/字、其余按 4 字符/token 粗估，误差可能 20% 以上。
+- **`bash` 与文件工具不互斥**：`bash` 之间会串行，但它与 `write_file` 打同一文件时没有锁保护——shell 的副作用无法静态判定，彻底解决需要文件变更检测。
+- **token 估算可能不准**：装了 `tiktoken` 就是精确计数；没装时中日韩字符按 1 token/字、其余按 4 字符/token 估算，误差可能 20% 以上，压缩时机会偏早或偏晚。
 - **嵌套参数模型未被充分验证**：pydantic 遇到嵌套模型会生成 `$defs` + `$ref`，部分 OpenAI 兼容网关对 `$ref` 支持不完整。
 - **轨迹面板是轮询而非增量**：run 进行中每 2 秒整份重读 trace 文件，会话很长时（几 MB）会明显变慢；真要长跑，需要加"只读新行"的偏移量。
 - **前端产物偏大**：约 531 KB（gzip 165 KB），主要是语法高亮与 Markdown 解析。本地从磁盘加载无感，要放到公网得按需拆包（代码块组件可懒加载）。
+- **沙箱只挡写，不挡读**：`bash` 仍能读 `~/.ssh`、`~/.aws` 这类文件，也能联网把内容发出去。landlock 的 `READ_FILE` 一旦纳入管控就得自己维护"允许读哪些目录"的白名单（`/usr`、`/lib`、`/proc`…），漏一个就到处报错，所以这版只做写隔离。真要在不可信任务上跑，还得配合网络隔离与凭据分离。
+- **沙箱依赖内核**：Linux 需要 landlock（5.13+，本机 WSL2 6.6 实测 ABI 3）；macOS 没有这个机制，`auto` 会降级为不隔离并提示，需要隔离得换平台或上容器。
 
 ## 下一步
 
 1. 把真实 trace 收成 fixture：现在的用例用脚本模型覆盖协议与接口，还缺"真实模型那次的输入输出"这一层
-2. `tiktoken` 计量替代字符估算
-3. `bash` 沙箱
-4. MCP 接入：工具层已经是统一注册表，加一个 MCP client 把远端工具注册进来即可；`web/server.py` 只需在装配处多一行
-5. skill：本质是"系统提示词 + 一组工具"的组合包，等工具生态稳定后再抽
-6. 轨迹面板增强：点某条 `结果` 跳到对话里对应卡片（靠 `call_id` 对齐）；用某条 trace 直接在浏览器里回放一轮（`ReplayModel` 已就绪，缺的是 Web 端入口）
+2. MCP 接入：工具层已经是统一注册表，加一个 MCP client 把远端工具注册进来即可；`web/server.py` 只需在装配处多一行
+3. skill：本质是"系统提示词 + 一组工具"的组合包，等工具生态稳定后再抽
+4. 轨迹面板增强：点某条 `结果` 跳到对话里对应卡片（靠 `call_id` 对齐）；用某条 trace 直接在浏览器里回放一轮（`ReplayModel` 已就绪，缺的是 Web 端入口）
+5. 读隔离与网络出站管控：landlock 也能管 `READ_FILE`，配合白名单与网络命名空间，才能跑不可信任务

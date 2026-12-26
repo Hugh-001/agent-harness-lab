@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import json
 from typing import AsyncIterator
 
 from .context import Context
@@ -29,6 +30,18 @@ DEFAULT_SYSTEM_PROMPT = (
     "任务完成后用简洁的中文说明你做了什么以及结果。"
 )
 
+SUMMARY_SYSTEM_PROMPT = (
+    "你在帮一个 agent 压缩对话历史。把下面这段早期对话压成简洁摘要，只保留：\n"
+    "1) 用户的目标与约束；\n"
+    "2) 已经确认的事实（文件路径、命令输出里的结论、关键数值）；\n"
+    "3) 已完成的动作与结论；\n"
+    "4) 尚未完成的事项。\n"
+    "不要编造，不要保留寒暄，用中文写，200 字以内。"
+)
+
+# 少于这么多条就不值得为摘要付一次模型调用，直接走截断
+MIN_SUMMARY_MESSAGES = 4
+
 
 class Agent:
     def __init__(
@@ -38,11 +51,13 @@ class Agent:
         context: Context | None = None,
         system_prompt: str = DEFAULT_SYSTEM_PROMPT,
         max_turns: int = 24,
+        summarize: bool = True,
     ) -> None:
         self.model = model
         self.tools = tools
         self.context = context or Context(system_prompt)
         self.max_turns = max_turns
+        self.summarize = summarize
 
     async def run(self, user_input: str) -> AsyncIterator[Event]:
         """推进一轮用户请求，直到模型给出最终答复或触达停止条件。"""
@@ -60,6 +75,8 @@ class Agent:
             yield TurnStart(turn)
 
             if self.context.needs_compact():
+                # 先用模型把早期段落压成摘要，压不动才走"截断 + 丢弃"
+                usage = _merge_usage(usage, await self._summarize_history())
                 self.context.compact()
 
             response = None
@@ -101,6 +118,39 @@ class Agent:
 
         yield TurnEnd(self.max_turns, "max_turns", usage)
 
+    async def _summarize_history(self) -> dict[str, int]:
+        """把早期对话压成摘要，返回这次摘要调用花掉的 token。
+
+        摘要失败（网络、额度）不能影响主流程：直接返回空，让 compact() 用截断兜底。
+        这次调用同样经过 model 层，所以会照常写进 trace——回放时顺序一致。
+        """
+        if not self.summarize:
+            return {}
+        prefix = self.context.prefix_for_summary()
+        if len(prefix) < MIN_SUMMARY_MESSAGES:
+            return {}
+
+        request = [
+            Message.system(SUMMARY_SYSTEM_PROMPT),
+            Message.user(_render_history(prefix)),
+        ]
+        parts: list[str] = []
+        usage: dict[str, int] = {}
+        try:
+            async for item in self.model.stream(request, []):
+                if isinstance(item, TextDelta):
+                    parts.append(item.text)
+                elif isinstance(item, ModelDone):
+                    usage = item.response.usage
+        except ModelError:
+            return {}
+
+        summary = "".join(parts).strip()
+        if not summary:
+            return {}
+        self.context.apply_summary(len(prefix), summary)
+        return usage
+
     def _close_open_turn(self) -> None:
         """中断（Ctrl-C / 取消）后收尾历史。
 
@@ -120,3 +170,26 @@ def _merge_usage(total: dict[str, int], delta: dict[str, int]) -> dict[str, int]
         if isinstance(value, int):
             merged[key] = merged.get(key, 0) + value
     return merged
+
+
+def _render_history(messages: list[Message]) -> str:
+    """把早期消息转成纯文本交给摘要模型，不带工具声明——它是来写摘要的，不是来干活的。"""
+    blocks: list[str] = []
+    for message in messages:
+        if message.role == "tool":
+            blocks.append(f"工具结果：{_clip(message.content, 300)}")
+            continue
+        if message.tool_calls:
+            calls = "；".join(
+                f"{call.name}({json.dumps(call.arguments, ensure_ascii=False)})"
+                for call in message.tool_calls
+            )
+            blocks.append(f"助手：{_clip(message.content, 200)}\n调用工具：{calls}")
+            continue
+        role = "用户" if message.role == "user" else "助手"
+        blocks.append(f"{role}：{_clip(message.content, 400)}")
+    return "\n\n".join(blocks)
+
+
+def _clip(text: str, limit: int) -> str:
+    return text if len(text) <= limit else text[:limit] + "…"
