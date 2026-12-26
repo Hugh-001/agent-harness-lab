@@ -196,6 +196,23 @@ export function useChat() {
     [open, refresh],
   )
 
+  /** 从某一轮之前分叉：历史截到该轮起点，输入可改写，用真实模型重跑。 */
+  const forkRun = useCallback(
+    async (targetRunId: string, text?: string) => {
+      const sid = sessionRef.current
+      if (!sid) return
+      try {
+        const result = await api.fork(sid, targetRunId, text)
+        setError(null)
+        await open(result.session_id)
+        void refresh()
+      } catch (exc) {
+        setError(String(exc))
+      }
+    },
+    [open, refresh],
+  )
+
   useEffect(() => {
     void (async () => {
       try {
@@ -223,6 +240,7 @@ export function useChat() {
     send,
     interject,
     replayRun,
+    forkRun,
     approve,
     cancel,
   }

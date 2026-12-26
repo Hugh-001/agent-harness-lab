@@ -223,6 +223,67 @@ async def _replay_case(report: Report, client: httpx.AsyncClient, base: str) -> 
     )
 
 
+async def _fork_case(report: Report, client: httpx.AsyncClient, base: str) -> None:
+    """从某一轮之前分叉：历史截断、输入改写、用真实模型重跑。"""
+    srv.ModelClient = lambda config: ScriptedModel(tool_then_answer())
+    session_id = (await client.post("/api/sessions")).json()["id"]
+    started = (await client.post(f"/api/sessions/{session_id}/messages", json={"text": "跑个命令"})).json()
+    run_id = started["run_id"]
+
+    async with client.stream("GET", f"/api/sessions/{session_id}/events") as response:
+        async for line in response.aiter_lines():
+            if not line.startswith("data:"):
+                continue
+            payload = json.loads(line[5:].strip())
+            if payload["type"] == "approval_required":
+                async with httpx.AsyncClient(base_url=base, timeout=30) as other:
+                    await other.post(
+                        f"/api/runs/{run_id}/approval",
+                        json={"call_id": payload["call_id"], "approved": True},
+                    )
+            if payload["type"] == "run_end":
+                break
+
+    forked = await client.post(
+        f"/api/sessions/{session_id}/fork",
+        json={"run_id": run_id, "text": "换成改写后的任务"},
+    )
+    body = forked.json()
+    report.check(
+        "分叉接口返回新会话",
+        forked.status_code == 200 and body["session_id"] != session_id,
+        forked.text,
+    )
+
+    async with client.stream("GET", f"/api/sessions/{body['session_id']}/events") as response:
+        async for line in response.aiter_lines():
+            if not line.startswith("data:"):
+                continue
+            payload = json.loads(line[5:].strip())
+            if payload["type"] == "approval_required":
+                async with httpx.AsyncClient(base_url=base, timeout=30) as other:
+                    await other.post(
+                        f"/api/runs/{body['run_id']}/approval",
+                        json={"call_id": payload["call_id"], "approved": True},
+                    )
+            if payload["type"] == "run_end":
+                break
+
+    detail = (await client.get(f"/api/sessions/{body['session_id']}")).json()
+    users = [message["content"] for message in detail["messages"] if message["role"] == "user"]
+    report.check("分叉使用改写后的输入", users == ["换成改写后的任务"], users)
+    report.check(
+        "分叉历史不含原会话的输入",
+        all("跑个命令" not in (message["content"] or "") for message in detail["messages"]),
+        [message["content"][:20] for message in detail["messages"]],
+    )
+    report.check(
+        "分叉跑出了自己的工具调用",
+        sum(1 for message in detail["messages"] if message["role"] == "tool") == 1,
+        [message["role"] for message in detail["messages"]],
+    )
+
+
 async def _trace_cases(report: Report, client: httpx.AsyncClient, session_id: str) -> None:
     trace = (await client.get(f"/api/sessions/{session_id}/trace")).json()
     kinds = [record["kind"] for record in trace["runs"][0]["records"]]
@@ -279,6 +340,7 @@ async def _cases(report: Report) -> None:
             session_id = await _run_first_round(report, client, base)
             await _interject_case(report, client, base)
             await _replay_case(report, client, base)
+            await _fork_case(report, client, base)
             await _trace_cases(report, client, session_id)
             await _cancel_case(report, client, session_id)
 

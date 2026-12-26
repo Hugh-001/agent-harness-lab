@@ -293,6 +293,7 @@ cd web/frontend && npm run build && cd -
 | `GET` | `/api/sessions/{id}` | 历史消息 + 统计 + 是否有在跑的 run + 待确认的调用 |
 | `POST` | `/api/sessions/{id}/messages` | 提交一轮输入，立即返回 `run_id`（不阻塞） |
 | `POST` | `/api/sessions/{id}/replay` | 在新会话里重放指定轮次（模型响应来自 trace） |
+| `POST` | `/api/sessions/{id}/fork` | 从某一轮之前分叉，改写输入后用真实模型重跑 |
 | `GET` | `/api/sessions/{id}/events` | SSE 事件流，`?after=<seq>` 从指定序号补发 |
 | `POST` | `/api/runs/{id}/approval` | 回填审批结果 |
 | `POST` | `/api/runs/{id}/cancel` | 取消本轮 |
@@ -332,6 +333,8 @@ cd web/frontend && npm run build && cd -
 面板头部的回环箭头是「重放这一轮」：`POST /api/sessions/{id}/replay` 会在**新会话**里用 `ReplayModel` 重跑该轮，模型响应全部来自 trace（不花钱、不联网），工具真实执行并通过审批。开新会话是刻意的——回放结果要和原记录并排比对，不能污染原历史。
 
 回放的上下文同样来自 trace：取该轮第一次 `模型请求` 的消息快照重建 `Context`（去掉末尾那条 user，交给 `Agent.run` 追加，避免重复），并把 `max_tokens` 给足、关掉摘要——多出一次模型调用就会和记录错位，直接触发 ReplayModel 的校验。
+
+面板头部的分支图标是「从这一轮之前分叉」：弹窗预填该轮原始输入，可以改，确认后在新会话里用**真实模型**重跑。分叉点和回放用的是同一份快照（截到该轮开始），所以不会切在 `tool` 消息上，工具结果与 `tool_calls` 的配对天然成立。原会话原封不动，两个结果可以并排比较。
 
 数据直接读 `traces/session-<id>.jsonl`，没有第二份结构：后端按 `session` 记录切分 run（CLI 写的老 trace 没有 `run_id`，用序号兜底），运行中读到写了一半的行会跳过而不是报 500。面板打开且 run 正在跑时每 2 秒补一次，所以能看到已经发生的模型调用——但逐 token 文本不落盘，文本只在 `模型响应` 里。
 
@@ -401,9 +404,8 @@ cd web/frontend && npm run build && cd -
 
 ## 下一步
 
-1. fork：从会话的某一轮分叉出新会话，改一句话重跑并保留原记录（trace 已成为唯一来源，具备条件）
-2. 把真实 trace 收成 fixture：现在的用例用脚本模型覆盖协议与接口，还缺"真实模型那次的输入输出"这一层
-3. skill：本质是"系统提示词 + 一组工具"的组合包，等工具生态稳定后再抽
-4. 轨迹面板增强：点某条 `结果` 跳到对话里对应卡片（靠 `call_id` 对齐）
-5. 读隔离与网络出站管控：landlock 也能管 `READ_FILE`，配合白名单与网络命名空间，才能跑不可信任务
-6. MCP 增强：HTTP/SSE 传输、服务端推送的工具变更通知、resources 与 prompts 两类能力
+1. 把真实 trace 收成 fixture：现在的用例用脚本模型覆盖协议与接口，还缺"真实模型那次的输入输出"这一层
+2. skill：本质是"系统提示词 + 一组工具"的组合包，等工具生态稳定后再抽
+3. 轨迹面板增强：点某条 `结果` 跳到对话里对应卡片（靠 `call_id` 对齐）
+4. 读隔离与网络出站管控：landlock 也能管 `READ_FILE`，配合白名单与网络命名空间，才能跑不可信任务
+5. MCP 增强：HTTP/SSE 传输、服务端推送的工具变更通知、resources 与 prompts 两类能力

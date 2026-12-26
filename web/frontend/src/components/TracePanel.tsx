@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { ChevronDown, ChevronRight, Loader2, RotateCcw, X } from 'lucide-react'
+import { ChevronDown, ChevronRight, GitBranch, Loader2, RotateCcw, X } from 'lucide-react'
 
 import { cn } from '@/lib/utils'
 import type { TraceRecord, TraceRun } from '@/types'
@@ -147,53 +147,70 @@ type Props = {
   loading: boolean
   onSelectRun: (runId: string) => void
   onReplay: (runId: string) => void
+  onFork: (runId: string, text?: string) => void
   onClose: () => void
 }
 
-export function TracePanel({ runs, active, loading, onSelectRun, onReplay, onClose }: Props) {
+export function TracePanel({ runs, active, loading, onSelectRun, onReplay, onFork, onClose }: Props) {
   const base = active?.started_at ?? active?.records[0]?.ts ?? 0
+
+  const fork = () => {
+    if (!active) return
+    const origin = active.records.find((record) => record.kind === 'user')?.text ?? ''
+    // 不弹原生 prompt（会被浏览器拦截，静默失败），把原文交给输入框编辑
+    onFork(active.run_id, origin)
+  }
 
   return (
     <aside className="flex w-[320px] shrink-0 flex-col border-l xl:w-[380px]">
       <div className="flex h-14 shrink-0 items-center gap-2 border-b px-3">
         <span className="text-xs font-medium">运行轨迹</span>
         {loading && <Loader2 className="size-3 animate-spin text-muted-foreground" />}
-        {runs.length > 1 && (
-          <select
-            value={active?.run_id ?? ''}
-            onChange={(event) => onSelectRun(event.target.value)}
-            className="ml-auto max-w-40 rounded border bg-background px-1.5 py-1 text-[11px] text-muted-foreground"
-          >
-            {runs.map((run, index) => (
-              <option key={run.run_id} value={run.run_id}>
-                第 {index + 1} 轮 · {run.records.length} 条
-              </option>
-            ))}
-          </select>
-        )}
-        {active && (
+        <div className="ml-auto flex items-center gap-1">
+          {runs.length > 1 && (
+            <select
+              value={active?.run_id ?? ''}
+              onChange={(event) => onSelectRun(event.target.value)}
+              className="max-w-24 rounded border bg-background px-1 py-1 text-[11px] text-muted-foreground"
+            >
+              {runs.map((run, index) => (
+                <option key={run.run_id} value={run.run_id}>
+                  第 {index + 1} 轮
+                </option>
+              ))}
+            </select>
+          )}
+          {active && (
+            <button
+              type="button"
+              onClick={fork}
+              className="flex items-center gap-1 rounded border px-1.5 py-1 text-[11px] text-muted-foreground hover:bg-muted"
+              title="从这一轮之前分叉：历史截到这一轮开始，输入可以改，用真实模型重跑"
+            >
+              <GitBranch className="size-3" />
+              分叉
+            </button>
+          )}
+          {active && (
+            <button
+              type="button"
+              onClick={() => active && onReplay(active.run_id)}
+              className="flex items-center gap-1 rounded border px-1.5 py-1 text-[11px] text-muted-foreground hover:bg-muted"
+              title="在新会话里重放这一轮：模型响应来自 trace，工具真实执行"
+            >
+              <RotateCcw className="size-3" />
+              重放
+            </button>
+          )}
           <button
             type="button"
-            onClick={() => {
-              const ok = window.confirm(
-                '在新会话里重放这一轮？\n模型响应来自 trace，不花钱；工具会真实执行，需要逐条确认。',
-              )
-              if (ok) onReplay(active.run_id)
-            }}
-            className={cn('rounded p-1 text-muted-foreground hover:bg-muted', runs.length <= 1 && 'ml-auto')}
-            title="在新会话里重放这一轮"
+            onClick={onClose}
+            className="rounded p-1 text-muted-foreground hover:bg-muted"
+            title="收起轨迹"
           >
-            <RotateCcw className="size-3.5" />
+            <X className="size-3.5" />
           </button>
-        )}
-        <button
-          type="button"
-          onClick={onClose}
-          className={cn('rounded p-1 text-muted-foreground hover:bg-muted', !active && runs.length <= 1 && 'ml-auto')}
-          title="收起轨迹"
-        >
-          <X className="size-3.5" />
-        </button>
+        </div>
       </div>
 
       <div className="flex-1 overflow-y-auto">

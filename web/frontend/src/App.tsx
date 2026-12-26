@@ -28,6 +28,8 @@ export default function App() {
   const chat = useChat()
   const { theme, toggle } = useTheme()
   const [traceOpen, setTraceOpen] = useState(false)
+  // 选中"分叉"后，先把该轮原文填进输入框让用户改，确认后才真正发起
+  const [forkTarget, setForkTarget] = useState<{ runId: string; text: string } | null>(null)
   const trace = useTrace(chat.sessionId, traceOpen, chat.running)
 
   const scrollRef = useRef<HTMLDivElement>(null)
@@ -117,8 +119,15 @@ export default function App() {
 
         <Composer
           running={chat.running}
+          fork={forkTarget}
           onSend={(text) => void chat.send(text)}
           onInterject={(text) => void chat.interject(text)}
+          onFork={(text) => {
+            if (!forkTarget) return
+            void chat.forkRun(forkTarget.runId, text)
+            setForkTarget(null)
+          }}
+          onCancelFork={() => setForkTarget(null)}
           onCancel={() => void chat.cancel()}
         />
       </div>
@@ -130,6 +139,7 @@ export default function App() {
           loading={trace.loading}
           onSelectRun={trace.select}
           onReplay={(runId) => void chat.replayRun(runId)}
+          onFork={(runId, text) => setForkTarget({ runId, text: text ?? '' })}
           onClose={() => setTraceOpen(false)}
         />
       )}

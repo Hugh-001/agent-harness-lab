@@ -380,6 +380,11 @@ class ReplayIn(BaseModel):
     run_id: str = Field(description="要回放的 trace 轮次")
 
 
+class ForkIn(BaseModel):
+    run_id: str = Field(description="从哪一轮之前分叉")
+    text: str | None = Field(default=None, description="改写后的输入；省略则沿用原输入")
+
+
 mcp_manager: McpManager | None = None
 
 
@@ -530,6 +535,36 @@ async def replay_run(session_id: str, body: ReplayIn) -> dict[str, Any]:
     run = RunState(id=uuid.uuid4().hex, session_id=target.id)
     target.run = run
     run.task = asyncio.create_task(_pump(target, run, prompt, model=replay, context=target.context))
+    return {"session_id": target.id, "run_id": run.id}
+
+
+@app.post("/api/sessions/{session_id}/fork")
+async def fork_run(session_id: str, body: ForkIn) -> dict[str, Any]:
+    """从某一轮之前分叉出新会话，用真实模型重跑（可改写这一轮的输入）。
+
+    历史截到该轮的起点：用当时的消息快照去掉末尾 user，所以分叉点不会
+    切在 tool 消息上，配对关系天然成立。
+    """
+    session = store.get(session_id)
+    if session.running:
+        raise HTTPException(status_code=409, detail="该会话正在运行，等它结束再分叉")
+
+    try:
+        origin = ReplayModel(session.trace_path, body.run_id)
+    except (OSError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=f"无法分叉：{exc}") from exc
+
+    prompt = (body.text or origin.user_text).strip()
+    if not prompt:
+        raise HTTPException(status_code=400, detail="这一轮没有用户输入，无法分叉")
+
+    target = store.create()
+    target.title = f"分叉 {body.run_id[:8]}"
+    target.context = _replay_context(origin)
+
+    run = RunState(id=uuid.uuid4().hex, session_id=target.id)
+    target.run = run
+    run.task = asyncio.create_task(_pump(target, run, prompt, context=target.context))
     return {"session_id": target.id, "run_id": run.id}
 
 

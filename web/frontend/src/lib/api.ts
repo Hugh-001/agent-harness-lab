@@ -45,6 +45,11 @@ export const api = {
     postJSON<{ session_id: string; run_id: string }>(`/api/sessions/${sessionId}/replay`, {
       run_id: runId,
     }),
+  fork: (sessionId: string, runId: string, text?: string) =>
+    postJSON<{ session_id: string; run_id: string }>(`/api/sessions/${sessionId}/fork`, {
+      run_id: runId,
+      text,
+    }),
   getTrace: (id: string) => getJSON<TraceResponse>(`/api/sessions/${id}/trace`),
 }
 
