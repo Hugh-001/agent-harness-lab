@@ -41,12 +41,14 @@ from .protocol import (
     TurnStart,
 )
 from .sandbox import SandboxConfig, landlock_abi
+from .scaffold import AgentsMdExists, draft_agents_md, write_agents_md
 from .session import SessionError, load_session, new_session_path, save_session
 from .tools import ToolRegistry, build_spec, register_builtin
 from .trace import ReplayModel, Trace, TracedAgent, TracedModel, load_context, new_trace_path
 
 __all__ = [
     "Agent",
+    "AgentsMdExists",
     "ApprovalGate",
     "ApprovalRequest",
     "DEFAULT_MODE",
@@ -88,6 +90,7 @@ __all__ = [
     "build_spec",
     "decide",
     "deny_message",
+    "draft_agents_md",
     "estimate_tokens",
     "is_dangerous",
     "landlock_abi",
@@ -104,4 +107,5 @@ __all__ = [
     "register_builtin",
     "save_session",
     "summary_enabled",
+    "write_agents_md",
 ]

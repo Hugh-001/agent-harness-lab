@@ -413,6 +413,75 @@ async def _permission_mode_case(report: Report, client: httpx.AsyncClient) -> No
     srv.ModelClient = lambda config: ScriptedModel(tool_then_answer())
 
 
+async def _session_manage_case(report: Report, client: httpx.AsyncClient, session_id: str) -> None:
+    """搜索、重命名、导出、删除，以及运行中禁止删除。"""
+    found = (await client.get("/api/sessions", params={"q": "跑个命令"})).json()
+    report.check(
+        "按内容搜索命中会话",
+        any(item["id"] == session_id for item in found),
+        [item["id"] for item in found],
+    )
+    missing = (await client.get("/api/sessions", params={"q": "搜不到的关键词"})).json()
+    report.check("搜索无结果时返回空列表", missing == [], missing)
+
+    renamed = await client.patch(f"/api/sessions/{session_id}", json={"title": "改名后的会话"})
+    report.check(
+        "重命名成功",
+        renamed.status_code == 200 and renamed.json()["title"] == "改名后的会话",
+        renamed.text,
+    )
+    detail = (await client.get(f"/api/sessions/{session_id}")).json()
+    report.check("重命名写入会话", detail["title"] == "改名后的会话", detail["title"])
+
+    blank = await client.patch(f"/api/sessions/{session_id}", json={"title": "   "})
+    report.check("空标题被拒绝", blank.status_code in {400, 422}, blank.text)
+
+    exported = await client.get(f"/api/sessions/{session_id}/export")
+    markdown = exported.text
+    report.check(
+        "导出 Markdown 含对话与工具调用",
+        exported.status_code == 200
+        and "text/markdown" in exported.headers.get("content-type", "")
+        and "# 改名后的会话" in markdown
+        and "## 用户" in markdown
+        and "### 工具调用 `bash`" in markdown
+        and "**结果 · `bash`**" in markdown,
+        markdown[:200],
+    )
+    report.check(
+        "导出带下载头",
+        "attachment" in exported.headers.get("content-disposition", ""),
+        exported.headers.get("content-disposition"),
+    )
+
+    # 删除要有历史可删：先跑一轮，确认 trace 存在，再删
+    srv.ModelClient = lambda config: ScriptedModel([{"text": "完成"}])
+    throwaway = (await client.post("/api/sessions")).json()["id"]
+    await client.post(f"/api/sessions/{throwaway}/messages", json={"text": "随便说一句"})
+    async with client.stream("GET", f"/api/sessions/{throwaway}/events") as response:
+        async for line in response.aiter_lines():
+            if line.startswith("data:") and '"run_end"' in line:
+                break
+    trace_file = srv.TRACES_DIR / f"session-{throwaway}.jsonl"
+    report.check("删除前 trace 已存在", trace_file.exists())
+
+    deleted = await client.delete(f"/api/sessions/{throwaway}")
+    report.check("删除会话", deleted.status_code == 200 and deleted.json()["deleted"], deleted.text)
+    gone = await client.get(f"/api/sessions/{throwaway}")
+    report.check("删除后查不到", gone.status_code == 404, gone.text)
+    report.check("删除会一并清掉 trace", not trace_file.exists())
+
+    # 运行中的会话不能删
+    srv.ModelClient = lambda config: ScriptedModel([{"text": "", "delay": 1.0}])
+    busy = (await client.post("/api/sessions")).json()["id"]
+    started = (await client.post(f"/api/sessions/{busy}/messages", json={"text": "慢任务"})).json()
+    blocked = await client.delete(f"/api/sessions/{busy}")
+    report.check("运行中的会话不能删除", blocked.status_code == 409, blocked.text)
+    await client.post(f"/api/runs/{started['run_id']}/cancel")
+
+    srv.ModelClient = lambda config: ScriptedModel(tool_then_answer())
+
+
 async def _cases(report: Report) -> None:
     srv.ModelClient = lambda config: ScriptedModel(tool_then_answer())
     async with running_server(srv.app) as base:
@@ -422,6 +491,7 @@ async def _cases(report: Report) -> None:
             await _replay_case(report, client, base)
             await _fork_case(report, client, base)
             await _trace_cases(report, client, session_id)
+            await _session_manage_case(report, client, session_id)
             await _permission_mode_case(report, client)
             await _cancel_case(report, client, session_id)
 

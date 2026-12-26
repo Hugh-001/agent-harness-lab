@@ -56,9 +56,10 @@ OPENAI_API_KEY=sk-xxx
 .venv/bin/python cli.py                        # 交互模式
 .venv/bin/python cli.py "统计当前目录的代码行数"  # 单次任务
 .venv/bin/python cli.py --mode accept_edits    # 写文件自动放行，命令仍需确认
+.venv/bin/python cli.py --init                 # 扫描工作目录生成 AGENTS.md 初稿
 ```
 
-交互模式里输入 `/mode read_only` 可以随时切换权限档位。
+交互模式里输入 `/mode read_only` 可以随时切换权限档位，输入 `/init` 生成 AGENTS.md 初稿。
 
 ## 事件流
 
@@ -187,6 +188,17 @@ CLI 的行为：
 单文件上限 8000 字符、合计 12000 字符，超出截断并标注；文件不存在就不加这段，不会给 prompt 塞噪音。CLI 与 Web 都走 `make_system_prompt()`，行为一致。
 
 Web 的会话在**新建时**读取，改完 AGENTS.md 需要新建会话才会生效（历史会话的 system prompt 已经写进 trace，不回改）。
+
+不知道从哪写起时，CLI 的 `/init`、`--init` 或 Web 侧边栏底部的「生成 AGENTS.md 初稿」会扫描工作目录，给出一份骨架：
+
+| 自动识别 | 来源 |
+|---|---|
+| 项目简介 | README 第一段正文 |
+| 常用命令 | `package.json` 的 scripts、`pyproject.toml` / `requirements.txt`、`tests/`、`cli.py`、`go.mod`、`Cargo.toml`、`Makefile` |
+| 目录结构 | 顶层目录与文件（跳过 `node_modules`、`.git`、`.venv` 等） |
+| 关键配置 | 上面这些配置文件里实际存在的项 |
+
+初稿不调用模型：确定性生成、离线、可测试。已存在时默认不覆盖（Web 会二次确认，CLI 交互模式问 `y/N`，非交互模式直接跳过）。
 
 ## bash 沙箱
 
@@ -334,15 +346,18 @@ cd web/frontend && npm run build && cd -
 .venv/bin/uvicorn web.server:app --port 8000     # http://127.0.0.1:8000
 ```
 
-界面能力：流式输出（逐 token 追加）、Markdown 渲染与代码高亮、工具卡片（参数 / 结果 / 耗时 / 失败标红，写文件显示 diff，todo 显示清单）、审批按钮（允许 / 拒绝 / 本会话总是允许）、权限模式切换（只读 / 需确认 / 接受编辑 / 全放行，随消息提交）、运行轮数与 token 统计、运行中插话（补充指令插入当前任务）、明亮与黑暗主题（跟随系统，可手动切换并记忆）、会话列表与历史回放、运行轨迹面板（右侧可折叠）、空状态示例任务。
+界面能力：流式输出（逐 token 追加）、Markdown 渲染与代码高亮、工具卡片（参数 / 结果 / 耗时 / 失败标红，写文件显示 diff，todo 显示清单）、审批按钮（允许 / 拒绝 / 本会话总是允许）、权限模式切换（只读 / 需确认 / 接受编辑 / 全放行，随消息提交）、运行轮数与 token 统计、会话搜索与重命名与删除、会话导出 Markdown、生成 AGENTS.md 初稿、运行中插话（补充指令插入当前任务）、明亮与黑暗主题（跟随系统，可手动切换并记忆）、会话列表与历史回放、运行轨迹面板（右侧可折叠）、空状态示例任务。
 
 ### 接口
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| `GET` | `/api/sessions` | 会话列表 |
+| `GET` | `/api/sessions` | 会话列表，`?q=` 按标题与对话内容搜索 |
 | `POST` | `/api/sessions` | 新建会话 |
 | `GET` | `/api/sessions/{id}` | 历史消息 + 统计 + 是否有在跑的 run + 待确认的调用 + 最近一次权限模式 |
+| `PATCH` | `/api/sessions/{id}` | 重命名（`title`，1-60 字符） |
+| `DELETE` | `/api/sessions/{id}` | 删除会话，同时删掉对应 trace；运行中返回 `409` |
+| `GET` | `/api/sessions/{id}/export` | 导出为 Markdown 附件（对话、工具调用与结果） |
 | `POST` | `/api/sessions/{id}/messages` | 提交一轮输入，立即返回 `run_id`（不阻塞）；可带 `permission_mode` 覆盖本轮模式 |
 | `POST` | `/api/sessions/{id}/replay` | 在新会话里重放指定轮次（模型响应来自 trace） |
 | `POST` | `/api/sessions/{id}/fork` | 从某一轮之前分叉，改写输入后用真实模型重跑 |
@@ -351,6 +366,7 @@ cd web/frontend && npm run build && cd -
 | `POST` | `/api/runs/{id}/cancel` | 取消本轮 |
 | `POST` | `/api/runs/{id}/interject` | 运行中补充指令，排队到下一轮开始前注入 |
 | `GET` | `/api/sessions/{id}/trace` | 按 run 分组的 trace 记录，`?run_id=` 可只看单轮 |
+| `POST` | `/api/workspace/agents-md` | 生成 AGENTS.md 初稿；已存在返回 `409`，带 `overwrite: true` 才覆盖 |
 
 三条约束决定了这套接口的形状：
 
@@ -416,8 +432,8 @@ cd web/frontend && npm run build && cd -
 
 | 文件 | 覆盖 |
 |---|---|
-| `tests/test_harness.py` | schema 生成、参数校验回灌、审批拒绝、按资源加锁（同文件不丢写 / 不同文件并行）、压缩后无孤立 tool 消息、会话往返、trace 落盘与回放错位检测、`ApprovalGate` 超时与 abort、九个内置工具的边界（跳过依赖目录 / 正则错误 / todo 校验 / diff 输出 / SSRF 拦截）、四档权限判定矩阵、AGENTS.md 注入与截断 |
-| `tests/test_web.py` | 会话 CRUD、并发提交 409、SSE 事件顺序与 seq 连续、审批回填与重复回填 409、`after` 补发、取消后历史收尾、trace 按 run 分组与坏行容错、按 run 覆盖权限模式（只读拒绝写操作、非法模式 400、trace 记录模式） |
+| `tests/test_harness.py` | schema 生成、参数校验回灌、审批拒绝、按资源加锁（同文件不丢写 / 不同文件并行）、压缩后无孤立 tool 消息、会话往返、trace 落盘与回放错位检测、`ApprovalGate` 超时与 abort、九个内置工具的边界（跳过依赖目录 / 正则错误 / todo 校验 / diff 输出 / SSRF 拦截）、四档权限判定矩阵、AGENTS.md 注入与截断、`/init` 初稿生成（命令识别 / 目录过滤 / 不覆盖已有） |
+| `tests/test_web.py` | 会话 CRUD、并发提交 409、SSE 事件顺序与 seq 连续、审批回填与重复回填 409、`after` 补发、取消后历史收尾、trace 按 run 分组与坏行容错、按 run 覆盖权限模式（只读拒绝写操作、非法模式 400、trace 记录模式）、会话搜索 / 重命名 / 导出 Markdown / 删除（含 trace 清理与运行中 409） |
 
 加用例就是在对应文件的 `_cases` 里写 `report.check(标题, 条件, detail)`：成功打 PASS，失败会把 detail 打出来，退出码非 0。
 
@@ -459,6 +475,9 @@ cd web/frontend && npm run build && cd -
 - **`list_dir` / `glob` 跳过依赖目录**：`.git`、`node_modules`、`.venv` 等不参与列举与查找，想看这些目录得显式给路径。
 - **AGENTS.md 改动需要新建会话**：system prompt 在会话创建时固定并写进 trace，旧会话不会热更新。
 - **权限模式只约束工具调用**：`auto` 模式不再拦截任何工具，沙箱是最后一道防线（且只挡写）。
+- **会话搜索是内存全量扫描**：本地单用户够用；会话上千条或要按工具输出搜索时，该换成倒排索引。
+- **导出只含对话**：Markdown 里有消息、工具参数与结果，但不含 trace 的原始 `model_request` / `usage` 记录；要审计模型输入请直接读 trace。
+- **`/init` 初稿不调用模型**：命令识别靠文件名与配置文件，识别不到就留占位，架构性总结需要自己补。
 
 ## 下一步
 

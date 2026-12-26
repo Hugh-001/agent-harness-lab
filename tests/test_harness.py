@@ -16,6 +16,7 @@ from pydantic import BaseModel, Field
 
 from harness import (
     Agent,
+    AgentsMdExists,
     ApprovalGate,
     Context,
     ErrorEvent,
@@ -33,6 +34,7 @@ from harness import (
     TurnEnd,
     build_spec,
     decide,
+    draft_agents_md,
     landlock_abi,
     load_instructions,
     load_session,
@@ -40,6 +42,7 @@ from harness import (
     normalize_mode,
     register_builtin,
     save_session,
+    write_agents_md,
 )
 from harness import config as harness_config
 
@@ -698,6 +701,55 @@ async def _permission_case(report: Report) -> None:
     )
 
 
+def _scaffold_case(report: Report) -> None:
+    """/init 初稿：识别命令、跳过依赖目录、已存在时不覆盖。"""
+    root = temp_dir("harness-init-")
+    (root / "README.md").write_text(
+        "# Demo\n\n一个用于测试 AGENTS.md 初稿生成的小项目。\n", encoding="utf-8"
+    )
+    (root / "pyproject.toml").write_text("[tool.pytest.ini_options]\n", encoding="utf-8")
+    (root / "tests").mkdir()
+    (root / "cli.py").write_text("", encoding="utf-8")
+    (root / "node_modules").mkdir()
+
+    draft = draft_agents_md(root)
+    report.check(
+        "初稿包含项目简介与命令",
+        "一个用于测试 AGENTS.md 初稿生成的小项目" in draft
+        and "python -m pytest" in draft
+        and "python cli.py" in draft,
+        draft,
+    )
+    report.check(
+        "初稿目录树跳过依赖目录",
+        "tests/" in draft and "node_modules" not in draft,
+        draft,
+    )
+
+    path = write_agents_md(root)
+    report.check("初稿写入 AGENTS.md", path.exists() and "## 常用命令" in path.read_text(encoding="utf-8"))
+
+    try:
+        write_agents_md(root)
+        report.check("已存在时拒绝覆盖", False, "没有抛异常")
+    except AgentsMdExists:
+        report.check("已存在时拒绝覆盖", True)
+
+    write_agents_md(root, overwrite=True)
+    report.check("overwrite=True 可以覆盖", "## 常用命令" in path.read_text(encoding="utf-8"))
+
+    node = temp_dir("harness-init-node-")
+    (node / "package.json").write_text(
+        json.dumps({"scripts": {"test": "vitest", "dev": "vite"}}), encoding="utf-8"
+    )
+    node_draft = draft_agents_md(node)
+    report.check(
+        "识别 npm 脚本",
+        "npm install" in node_draft and "npm run test" in node_draft and "npm run dev" in node_draft,
+        node_draft,
+    )
+
+
 def _instructions_case(report: Report) -> None:
     """AGENTS.md：项目级与用户级都注入，超长截断，没有就不加噪音。"""
     original = harness_config.USER_INSTRUCTION_FILE
@@ -742,6 +794,7 @@ async def _cases(report: Report) -> None:
     await _builtin_tools_case(report)
     await _permission_case(report)
     _instructions_case(report)
+    _scaffold_case(report)
     await _sandbox_case(report)
 
 

@@ -24,8 +24,9 @@ from dataclasses import asdict, dataclass, field
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, AsyncIterator
+from urllib.parse import quote
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from sse_starlette.sse import EventSourceResponse
@@ -34,6 +35,7 @@ from harness import (
     DEFAULT_MODE,
     PERMISSION_MODES,
     Agent,
+    AgentsMdExists,
     ApprovalGate,
     ApprovalRequest,
     Context,
@@ -61,6 +63,7 @@ from harness import (
     register_builtin,
     save_session,
     summary_enabled,
+    write_agents_md,
 )
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -422,8 +425,21 @@ app = FastAPI(title="agent harness web", version="1.0", lifespan=lifespan)
 
 
 @app.get("/api/sessions")
-async def list_sessions() -> list[dict[str, Any]]:
+async def list_sessions(q: str = "") -> list[dict[str, Any]]:
     items = sorted(store.sessions.values(), key=lambda item: item.updated_at, reverse=True)
+    keyword = q.strip().lower()
+    if keyword:
+        # 只搜标题与会话内容，system prompt 里带着工作目录和 AGENTS.md，搜它没有意义
+        items = [
+            item
+            for item in items
+            if keyword in (item.title or "").lower()
+            or any(
+                keyword in (message.content or "").lower()
+                for message in item.context.messages
+                if message.role in {"user", "assistant"}
+            )
+        ]
     return [
         {
             "id": item.id,
@@ -440,6 +456,101 @@ async def list_sessions() -> list[dict[str, Any]]:
 async def create_session() -> dict[str, Any]:
     session = store.create()
     return {"id": session.id, "title": "新会话", "updated_at": session.updated_at}
+
+
+class RenameIn(BaseModel):
+    title: str = Field(min_length=1, max_length=60, description="新的会话标题")
+
+
+@app.patch("/api/sessions/{session_id}")
+async def rename_session(session_id: str, body: RenameIn) -> dict[str, Any]:
+    session = store.get(session_id)
+    title = body.title.strip()
+    if not title:
+        raise HTTPException(status_code=400, detail="标题不能为空")
+    session.title = title
+    store.save(session)
+    return {"id": session.id, "title": session.title, "updated_at": session.updated_at}
+
+
+@app.delete("/api/sessions/{session_id}")
+async def delete_session(session_id: str) -> dict[str, Any]:
+    """删除会话：会话文件与 trace 一起删——历史只在 trace 里，留一半等于留脏数据。"""
+    session = store.get(session_id)
+    if session.running:
+        raise HTTPException(status_code=409, detail="会话正在运行，先取消或等它结束")
+    store.sessions.pop(session_id, None)
+    session.path.unlink(missing_ok=True)
+    session.trace_path.unlink(missing_ok=True)
+    return {"deleted": True, "id": session_id}
+
+
+def _fence(text: str) -> str:
+    """按内容里最长的反引号串决定代码围栏长度，避免被内容截断。"""
+    marker = "```"
+    while marker in text:
+        marker += "`"
+    return f"{marker}text\n{text.rstrip()}\n{marker}"
+
+
+def _render_markdown(session: SessionRuntime) -> str:
+    """把会话渲染成可读的 Markdown，用于导出与归档。"""
+    lines = [
+        f"# {session.title or '未命名会话'}",
+        "",
+        f"- 会话：`{session.id}`",
+        f"- 工作目录：`{WORKSPACE}`",
+        f"- 更新时间：{time.strftime('%Y-%m-%d %H:%M', time.localtime(session.updated_at))}",
+        f"- 消息条数：{len(session.context.messages) - 1}",
+        "",
+        "---",
+        "",
+    ]
+    names: dict[str, str] = {}
+    for message in session.context.messages[1:]:
+        if message.role == "user":
+            lines += ["## 用户", "", message.content.strip(), ""]
+        elif message.role == "assistant":
+            if message.content.strip():
+                lines += ["## 助手", "", message.content.strip(), ""]
+            for call in message.tool_calls:
+                names[call.call_id] = call.name
+                args = json.dumps(call.arguments, ensure_ascii=False, indent=2)
+                lines += [f"### 工具调用 `{call.name}`", "", _fence(args), ""]
+        elif message.role == "tool":
+            name = names.get(message.tool_call_id or "", "tool")
+            lines += [f"**结果 · `{name}`**", "", _fence(message.content), ""]
+    return "\n".join(lines).rstrip() + "\n"
+
+
+@app.get("/api/sessions/{session_id}/export")
+async def export_session(session_id: str) -> Response:
+    session = store.get(session_id)
+    filename = "".join(
+        char if char not in {"\\", "/", ":", "*", "?", '"', "<", ">", "|", "\n"} else "_"
+        for char in (session.title or session.id)
+    )[:60]
+    return Response(
+        content=_render_markdown(session),
+        media_type="text/markdown; charset=utf-8",
+        headers={
+            "Content-Disposition": f"attachment; filename*=UTF-8''{quote(filename + '.md')}"
+        },
+    )
+
+
+class InitAgentsIn(BaseModel):
+    overwrite: bool = Field(default=False, description="已存在时是否覆盖")
+
+
+@app.post("/api/workspace/agents-md")
+async def init_agents_md(body: InitAgentsIn) -> dict[str, Any]:
+    """按工作目录扫描生成 AGENTS.md 初稿；已存在默认不覆盖。"""
+    try:
+        path = write_agents_md(WORKSPACE, overwrite=body.overwrite)
+    except AgentsMdExists as exc:
+        raise HTTPException(status_code=409, detail=f"AGENTS.md 已存在：{exc}") from exc
+    return {"path": str(path), "bytes": path.stat().st_size}
 
 
 @app.get("/api/sessions/{session_id}")

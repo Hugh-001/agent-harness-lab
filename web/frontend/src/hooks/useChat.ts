@@ -24,6 +24,8 @@ export function useChat() {
   const [running, setRunning] = useState(false)
   const [runId, setRunId] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
+  // 轻量提示（生成 AGENTS.md、导出等），与错误条分开显示
+  const [notice, setNotice] = useState<string | null>(null)
   // 权限模式：本机偏好存 localStorage，打开会话时以会话记录的为准
   const [mode, setModeState] = useState<PermissionMode>(readMode)
   // 本轮运行的轮数与 token 汇总，来自 turn_start / turn_end 事件
@@ -31,19 +33,35 @@ export function useChat() {
 
   const sessionRef = useRef<string | null>(null)
   const closer = useRef<(() => void) | null>(null)
+  // 会话搜索词：refresh() 不带参数时沿用，避免删改后把筛选状态丢掉
+  const queryRef = useRef('')
 
   const setMode = useCallback((next: PermissionMode) => {
     setModeState(next)
     localStorage.setItem(MODE_KEY, next)
   }, [])
 
-  const refresh = useCallback(async () => {
+  const flash = useCallback((text: string) => {
+    setNotice(text)
+    window.setTimeout(() => setNotice(null), 6000)
+  }, [])
+
+  const refresh = useCallback(async (q?: string) => {
+    const query = q ?? queryRef.current
+    queryRef.current = query
     try {
-      setSessions(await api.listSessions())
+      setSessions(await api.listSessions(query))
     } catch (exc) {
       setError(String(exc))
     }
   }, [])
+
+  const search = useCallback(
+    async (q: string) => {
+      await refresh(q)
+    },
+    [refresh],
+  )
 
   const detach = useCallback(() => {
     closer.current?.()
@@ -254,6 +272,64 @@ export function useChat() {
     return () => detach()
   }, [detach, open])
 
+  /** 重命名会话：只改标题，不碰历史。 */
+  const rename = useCallback(
+    async (id: string, title: string) => {
+      const next = title.trim()
+      if (!next) return
+      try {
+        await api.renameSession(id, next)
+        if (sessionRef.current === id) setTitle(next)
+        await refresh()
+      } catch (exc) {
+        setError(String(exc))
+      }
+    },
+    [refresh],
+  )
+
+  /** 删除会话：会话文件与 trace 一起删；删的是当前会话就切到下一个。 */
+  const remove = useCallback(
+    async (id: string) => {
+      try {
+        await api.removeSession(id)
+        if (sessionRef.current === id) {
+          detach()
+          sessionRef.current = null
+          setSessionId(null)
+          setTitle('新会话')
+          setItems([])
+          setRunning(false)
+          setRunId(null)
+          setStats({ turns: 0, tokens: 0 })
+        }
+        const list = await api.listSessions(queryRef.current)
+        setSessions(list)
+        if (!sessionRef.current && list.length > 0) await open(list[0].id)
+      } catch (exc) {
+        setError(String(exc))
+      }
+    },
+    [detach, open],
+  )
+
+  /** 生成 AGENTS.md 初稿：已存在时返回 exists，由组件决定是否确认覆盖。 */
+  const initAgents = useCallback(
+    async (overwrite = false): Promise<'ok' | 'exists' | 'error'> => {
+      try {
+        const result = await api.initAgentsMd(overwrite)
+        flash(`已生成 ${result.path}，新建会话后生效`)
+        return 'ok'
+      } catch (exc) {
+        const message = String(exc)
+        if (!overwrite && message.includes('已存在')) return 'exists'
+        setError(message)
+        return 'error'
+      }
+    },
+    [flash],
+  )
+
   return {
     sessions,
     sessionId,
@@ -261,17 +337,24 @@ export function useChat() {
     items,
     running,
     error,
+    notice,
     mode,
     setMode,
     stats,
+    exportUrl: sessionId ? api.exportUrl(sessionId) : null,
     dismissError: () => setError(null),
+    dismissNotice: () => setNotice(null),
     refresh,
+    search,
     open,
     create,
     send,
     interject,
     replayRun,
     forkRun,
+    rename,
+    remove,
+    initAgents,
     approve,
     cancel,
   }

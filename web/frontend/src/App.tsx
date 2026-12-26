@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { Moon, PanelRight, ShieldCheck, Sparkles, Sun, X } from 'lucide-react'
+import { Download, Moon, PanelRight, ShieldCheck, Sparkles, Sun, X } from 'lucide-react'
 
 import { Composer } from '@/components/Composer'
 import { MessageItem } from '@/components/MessageItem'
@@ -78,6 +78,10 @@ export default function App() {
         activeId={chat.sessionId}
         onSelect={(id) => void chat.open(id)}
         onCreate={() => void chat.create()}
+        onSearch={(q) => void chat.search(q)}
+        onRename={(id, title) => void chat.rename(id, title)}
+        onDelete={(id) => void chat.remove(id)}
+        onInitAgents={chat.initAgents}
       />
 
       <div className="flex min-w-0 flex-1 flex-col">
@@ -96,6 +100,17 @@ export default function App() {
             </span>
           )}
           <div className="ml-auto flex items-center gap-1">
+            {chat.exportUrl && (
+              <a
+                href={chat.exportUrl}
+                download
+                title="导出为 Markdown"
+                className="inline-flex h-7 items-center gap-1 rounded-md px-2 text-[11px] text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+              >
+                <Download className="size-3.5" />
+                导出
+              </a>
+            )}
             <label
               className="flex items-center gap-1 rounded-md border bg-background px-1.5 py-1 text-[11px] text-muted-foreground transition-colors hover:bg-muted/60 has-[select:disabled]:opacity-50"
               title={MODE_OPTIONS.find((option) => option.value === chat.mode)?.hint}
@@ -137,6 +152,15 @@ export default function App() {
           <div className="flex items-center gap-2 border-b border-destructive/30 bg-destructive/10 px-5 py-2 text-xs text-destructive">
             <span className="min-w-0 flex-1 truncate">{chat.error}</span>
             <button type="button" onClick={chat.dismissError} className="shrink-0">
+              <X className="size-3.5" />
+            </button>
+          </div>
+        )}
+
+        {chat.notice && (
+          <div className="flex items-center gap-2 border-b bg-emerald-500/10 px-5 py-2 text-xs text-emerald-700 dark:text-emerald-400">
+            <span className="min-w-0 flex-1 truncate">{chat.notice}</span>
+            <button type="button" onClick={chat.dismissNotice} className="shrink-0">
               <X className="size-3.5" />
             </button>
           </div>

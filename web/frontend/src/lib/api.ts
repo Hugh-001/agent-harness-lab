@@ -16,9 +16,9 @@ async function getJSON<T>(url: string): Promise<T> {
   return response.json() as Promise<T>
 }
 
-async function postJSON<T>(url: string, body?: unknown): Promise<T> {
+async function sendJSON<T>(url: string, method: string, body?: unknown): Promise<T> {
   const response = await fetch(url, {
-    method: 'POST',
+    method,
     headers: body === undefined ? undefined : { 'Content-Type': 'application/json' },
     body: body === undefined ? undefined : JSON.stringify(body),
   })
@@ -26,10 +26,19 @@ async function postJSON<T>(url: string, body?: unknown): Promise<T> {
   return response.json() as Promise<T>
 }
 
+const postJSON = <T,>(url: string, body?: unknown) => sendJSON<T>(url, 'POST', body)
+
 export const api = {
-  listSessions: () => getJSON<SessionSummary[]>('/api/sessions'),
+  listSessions: (q?: string) =>
+    getJSON<SessionSummary[]>(`/api/sessions${q ? `?q=${encodeURIComponent(q)}` : ''}`),
   createSession: () => postJSON<{ id: string }>('/api/sessions'),
   getSession: (id: string) => getJSON<SessionDetail>(`/api/sessions/${id}`),
+  renameSession: (id: string, title: string) =>
+    sendJSON<{ id: string; title: string }>(`/api/sessions/${id}`, 'PATCH', { title }),
+  removeSession: (id: string) => sendJSON<{ deleted: boolean }>(`/api/sessions/${id}`, 'DELETE'),
+  exportUrl: (id: string) => `/api/sessions/${id}/export`,
+  initAgentsMd: (overwrite = false) =>
+    postJSON<{ path: string; bytes: number }>('/api/workspace/agents-md', { overwrite }),
   sendMessage: (id: string, text: string, permissionMode?: PermissionMode) =>
     postJSON<{ run_id: string; permission_mode: PermissionMode }>(
       `/api/sessions/${id}/messages`,

@@ -51,6 +51,7 @@ from harness import (
     register_builtin,
     save_session,
     summary_enabled,
+    write_agents_md,
 )
 
 DIM, BOLD, RED, YELLOW, CYAN, RESET = (
@@ -123,6 +124,25 @@ def _describe(call: ToolCall) -> str:
     if call.name in {"write_file", "edit_file"}:
         return f"{DIM}{args.get('path', '')}{RESET}"
     return f"{DIM}{json.dumps(args, ensure_ascii=False)[:160]}{RESET}"
+
+
+def init_agents_md(workspace: Path, can_prompt: bool) -> None:
+    """在终端里生成 AGENTS.md 初稿；已存在时按需确认覆盖。"""
+    target = workspace / "AGENTS.md"
+    if target.exists():
+        if not can_prompt:
+            print(f"{YELLOW}⚠ AGENTS.md 已存在，非交互模式不覆盖：{target}{RESET}")
+            return
+        answer = input(f"{YELLOW}AGENTS.md 已存在，覆盖？[y/N]{RESET} ").strip().lower()
+        if answer not in {"y", "yes"}:
+            print(f"{DIM}已取消{RESET}")
+            return
+    try:
+        path = write_agents_md(workspace, overwrite=True)
+    except OSError as exc:
+        print(f"{RED}✗ 写入失败：{exc}{RESET}")
+        return
+    print(f"{DIM}已生成 {path}，新建会话后生效{RESET}")
 
 
 def resolve_mode(value: str | None) -> str:
@@ -199,6 +219,11 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help="权限模式：read_only 只读 / default 需确认 / accept_edits 自动接受编辑 / auto 全放行",
     )
+    parser.add_argument(
+        "--init",
+        action="store_true",
+        help="扫描工作目录生成 AGENTS.md 初稿后退出（已存在需确认覆盖）",
+    )
     return parser.parse_args()
 
 
@@ -207,6 +232,10 @@ async def main() -> None:
     args = parse_args()
     workspace = Path(os.environ.get("AGENT_WORKSPACE", ".")).expanduser().resolve()
     mode = resolve_mode(args.mode)
+
+    if args.init:
+        init_agents_md(workspace, sys.stdin.isatty())
+        return
 
     replay = ReplayModel(Path(args.replay)) if args.replay else None
     if replay is None and not os.environ.get("OPENAI_API_KEY"):
@@ -282,7 +311,7 @@ async def main() -> None:
 
         print(
             f"{BOLD}agent harness{RESET} {DIM}· workspace {workspace} · "
-            f"权限 {approver.mode} · Ctrl-C 中断本轮{RESET}"
+            f"权限 {approver.mode} · /mode 切换 · /init 生成 AGENTS.md · Ctrl-C 中断本轮{RESET}"
         )
         while True:
             try:
@@ -294,6 +323,9 @@ async def main() -> None:
                 continue
             if prompt.strip() in {"/exit", "/quit"}:
                 return
+            if prompt.strip() == "/init":
+                init_agents_md(workspace, sys.stdin.isatty())
+                continue
             if prompt.strip().startswith("/mode"):
                 pieces = prompt.strip().split(maxsplit=1)
                 if len(pieces) == 1:
