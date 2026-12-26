@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 import json
-from typing import AsyncIterator
+from typing import AsyncIterator, Awaitable, Callable
 
 from .context import Context
 from .model import ModelClient, ModelError
@@ -52,12 +52,15 @@ class Agent:
         system_prompt: str = DEFAULT_SYSTEM_PROMPT,
         max_turns: int = 24,
         summarize: bool = True,
+        steering: Callable[[], Awaitable[str | None]] | None = None,
     ) -> None:
         self.model = model
         self.tools = tools
         self.context = context or Context(system_prompt)
         self.max_turns = max_turns
         self.summarize = summarize
+        # 运行中插话：每轮开始前问一次，有内容就并进历史
+        self.steering = steering
 
     async def run(self, user_input: str) -> AsyncIterator[Event]:
         """推进一轮用户请求，直到模型给出最终答复或触达停止条件。"""
@@ -73,6 +76,7 @@ class Agent:
 
         for turn in range(1, self.max_turns + 1):
             yield TurnStart(turn)
+            await self._apply_steering()
 
             if self.context.needs_compact():
                 # 先用模型把早期段落压成摘要，压不动才走"截断 + 丢弃"
@@ -117,6 +121,18 @@ class Agent:
                 yield ToolResultEvent(result)
 
         yield TurnEnd(self.max_turns, "max_turns", usage)
+
+    async def _apply_steering(self) -> None:
+        """把用户在运行中追加的指令并进历史。
+
+        时机必须是"每轮开始"：上一轮的 tool 结果已经就位，
+        在这里插 user 消息不会破坏 assistant.tool_calls 与 tool 的配对。
+        """
+        if self.steering is None:
+            return
+        text = await self.steering()
+        if text and text.strip():
+            self.context.add(Message.user(text.strip()))
 
     async def _summarize_history(self) -> dict[str, int]:
         """把早期对话压成摘要，返回这次摘要调用花掉的 token。

@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { Send, Square } from 'lucide-react'
+import { CornerDownRight, Send, Square } from 'lucide-react'
 
 import { Button } from '@/components/ui/button'
 import { Textarea } from '@/components/ui/textarea'
@@ -7,17 +7,20 @@ import { Textarea } from '@/components/ui/textarea'
 type Props = {
   running: boolean
   onSend: (text: string) => void
+  onInterject: (text: string) => void
   onCancel: () => void
 }
 
-export function Composer({ running, onSend, onCancel }: Props) {
+export function Composer({ running, onSend, onInterject, onCancel }: Props) {
   const [text, setText] = useState('')
 
   const submit = () => {
     const value = text.trim()
-    if (!value || running) return
+    if (!value) return
     setText('')
-    onSend(value)
+    // 运行中发送 = 给当前任务补充指令，而不是排队一个新任务
+    if (running) onInterject(value)
+    else onSend(value)
   }
 
   return (
@@ -33,23 +36,32 @@ export function Composer({ running, onSend, onCancel }: Props) {
               submit()
             }
           }}
-          placeholder={running ? 'agent 正在执行…' : '描述任务，例如：统计当前目录的代码行数'}
-          disabled={running}
+          placeholder={
+            running
+              ? '补充指令，例如：先别改那个文件，把 tests 也看一下'
+              : '描述任务，例如：统计当前目录的代码行数'
+          }
           rows={2}
           className="max-h-40 min-h-11 resize-none"
         />
-        {running ? (
+        <Button
+          size="icon"
+          onClick={submit}
+          disabled={!text.trim()}
+          title={running ? '插入当前任务（下一轮生效）' : '发送'}
+        >
+          {running ? <CornerDownRight className="size-4" /> : <Send className="size-4" />}
+        </Button>
+        {running && (
           <Button variant="outline" size="icon" onClick={onCancel} title="取消本轮">
             <Square className="size-3.5" />
-          </Button>
-        ) : (
-          <Button size="icon" onClick={submit} disabled={!text.trim()} title="发送">
-            <Send className="size-4" />
           </Button>
         )}
       </div>
       <p className="mx-auto mt-2 max-w-3xl text-[11px] text-muted-foreground">
-        Enter 发送 · Shift+Enter 换行 · 执行命令、写文件前会先请求确认
+        {running
+          ? 'Enter 插入当前任务（下一轮开始前生效）· Shift+Enter 换行'
+          : 'Enter 发送 · Shift+Enter 换行 · 执行命令、写文件前会先请求确认'}
       </p>
     </div>
   )

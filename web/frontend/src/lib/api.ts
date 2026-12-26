@@ -39,6 +39,12 @@ export const api = {
       remember,
     }),
   cancel: (runId: string) => postJSON<{ cancelled: boolean }>(`/api/runs/${runId}/cancel`),
+  interject: (runId: string, text: string) =>
+    postJSON<{ accepted: boolean; queued: number }>(`/api/runs/${runId}/interject`, { text }),
+  replay: (sessionId: string, runId: string) =>
+    postJSON<{ session_id: string; run_id: string }>(`/api/sessions/${sessionId}/replay`, {
+      run_id: runId,
+    }),
   getTrace: (id: string) => getJSON<TraceResponse>(`/api/sessions/${id}/trace`),
 }
 

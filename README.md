@@ -274,7 +274,7 @@ cd web/frontend && npm run build && cd -
 .venv/bin/uvicorn web.server:app --port 8000     # http://127.0.0.1:8000
 ```
 
-界面能力：流式输出（逐 token 追加）、Markdown 渲染与代码高亮、工具卡片（参数 / 结果 / 耗时 / 失败标红）、审批按钮（允许 / 拒绝 / 本会话总是允许）、明亮与黑暗主题（跟随系统，可手动切换并记忆）、会话列表与历史回放、运行轨迹面板（右侧可折叠）。
+界面能力：流式输出（逐 token 追加）、Markdown 渲染与代码高亮、工具卡片（参数 / 结果 / 耗时 / 失败标红）、审批按钮（允许 / 拒绝 / 本会话总是允许）、运行中插话（补充指令插入当前任务）、明亮与黑暗主题（跟随系统，可手动切换并记忆）、会话列表与历史回放、运行轨迹面板（右侧可折叠）。
 
 ### 接口
 
@@ -282,11 +282,13 @@ cd web/frontend && npm run build && cd -
 |---|---|---|
 | `GET` | `/api/sessions` | 会话列表 |
 | `POST` | `/api/sessions` | 新建会话 |
-| `GET` | `/api/sessions/{id}` | 历史消息 + 统计 + 是否有在跑的 run |
+| `GET` | `/api/sessions/{id}` | 历史消息 + 统计 + 是否有在跑的 run + 待确认的调用 |
 | `POST` | `/api/sessions/{id}/messages` | 提交一轮输入，立即返回 `run_id`（不阻塞） |
+| `POST` | `/api/sessions/{id}/replay` | 在新会话里重放指定轮次（模型响应来自 trace） |
 | `GET` | `/api/sessions/{id}/events` | SSE 事件流，`?after=<seq>` 从指定序号补发 |
 | `POST` | `/api/runs/{id}/approval` | 回填审批结果 |
 | `POST` | `/api/runs/{id}/cancel` | 取消本轮 |
+| `POST` | `/api/runs/{id}/interject` | 运行中补充指令，排队到下一轮开始前注入 |
 | `GET` | `/api/sessions/{id}/trace` | 按 run 分组的 trace 记录，`?run_id=` 可只看单轮 |
 
 三条约束决定了这套接口的形状：
@@ -296,6 +298,14 @@ cd web/frontend && npm run build && cd -
 3. **心跳与事件分离**：空闲时每 15 秒发 SSE 注释帧（`sse-starlette` 的 `ping`），不占用事件序号。
 
 审批事件 (`approval_required`) 只是普通事件的一条：`ApprovalGate` 先把它发出去，再 `await` 一个 Future；前端 `POST` 回填后 `Future` 被唤醒，工具才真正执行。超时（默认 300 秒）按拒绝处理，用户关掉页面不会把 run 永久挂住。
+
+### 运行中插话
+
+任务跑起来之后还能补充指令，不用取消重来：`POST /api/runs/{id}/interject` 把话排进队列，`Agent` 在**下一轮开始前**取走并写进历史，界面上的气泡带「插话」标记。
+
+时机是这里唯一的技术点。插在工具执行中间会破坏 `assistant(tool_calls) → tool` 的配对，接口会直接报错。放在"每轮开始"最安全：上一轮的 tool 结果已经就位，新消息排在它后面，序列天然合法。
+
+插话同样走事件流（`interject`），所以刷新页面、断线重连之后仍能还原；run 结束后再插话返回 `409`，提示直接发新消息。
 
 ### 轨迹面板
 
@@ -310,6 +320,10 @@ cd web/frontend && npm run build && cd -
 | `第 N 轮开始` / `结束` | 轮次与结束原因 |
 
 点任意一行展开原始 JSON——排查"模型为什么这么答"时，看的是 `模型请求` 里当时到底发了哪些消息，而不是猜。一个会话跑过多轮时，右上角下拉可以切换查看。
+
+面板头部的回环箭头是「重放这一轮」：`POST /api/sessions/{id}/replay` 会在**新会话**里用 `ReplayModel` 重跑该轮，模型响应全部来自 trace（不花钱、不联网），工具真实执行并通过审批。开新会话是刻意的——回放结果要和原记录并排比对，不能污染原历史。
+
+回放的上下文同样来自 trace：取该轮第一次 `模型请求` 的消息快照重建 `Context`（去掉末尾那条 user，交给 `Agent.run` 追加，避免重复），并把 `max_tokens` 给足、关掉摘要——多出一次模型调用就会和记录错位，直接触发 ReplayModel 的校验。
 
 数据直接读 `traces/session-<id>.jsonl`，没有第二份结构：后端按 `session` 记录切分 run（CLI 写的老 trace 没有 `run_id`，用序号兜底），运行中读到写了一半的行会跳过而不是报 500。面板打开且 run 正在跑时每 2 秒补一次，所以能看到已经发生的模型调用——但逐 token 文本不落盘，文本只在 `模型响应` 里。
 
@@ -374,11 +388,12 @@ cd web/frontend && npm run build && cd -
 - **前端产物偏大**：约 531 KB（gzip 165 KB），主要是语法高亮与 Markdown 解析。本地从磁盘加载无感，要放到公网得按需拆包（代码块组件可懒加载）。
 - **沙箱只挡写，不挡读**：`bash` 仍能读 `~/.ssh`、`~/.aws` 这类文件，也能联网把内容发出去。landlock 的 `READ_FILE` 一旦纳入管控就得自己维护"允许读哪些目录"的白名单（`/usr`、`/lib`、`/proc`…），漏一个就到处报错，所以这版只做写隔离。真要在不可信任务上跑，还得配合网络隔离与凭据分离。
 - **沙箱依赖内核**：Linux 需要 landlock（5.13+，本机 WSL2 6.6 实测 ABI 3）；macOS 没有这个机制，`auto` 会降级为不隔离并提示，需要隔离得换平台或上容器。
+- **回放会真实执行工具**：只有模型响应来自 trace，`bash`、写文件这些副作用是真的。审批会逐条拦，但回放一条包含危险命令的旧记录时，别顺手全部允许。
 
 ## 下一步
 
 1. 把真实 trace 收成 fixture：现在的用例用脚本模型覆盖协议与接口，还缺"真实模型那次的输入输出"这一层
 2. skill：本质是"系统提示词 + 一组工具"的组合包，等工具生态稳定后再抽
-3. 轨迹面板增强：点某条 `结果` 跳到对话里对应卡片（靠 `call_id` 对齐）；用某条 trace 直接在浏览器里回放一轮（`ReplayModel` 已就绪，缺的是 Web 端入口）
+3. 轨迹面板增强：点某条 `结果` 跳到对话里对应卡片（靠 `call_id` 对齐）
 4. 读隔离与网络出站管控：landlock 也能管 `READ_FILE`，配合白名单与网络命名空间，才能跑不可信任务
 5. MCP 增强：HTTP/SSE 传输、服务端推送的工具变更通知、resources 与 prompts 两类能力

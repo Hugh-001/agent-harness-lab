@@ -41,6 +41,39 @@ def new_trace_path(directory: str | Path) -> Path:
     return Path(directory) / f"{stamp}-{uuid.uuid4().hex[:6]}.jsonl"
 
 
+def _read_records(path: Path) -> list[dict[str, Any]]:
+    records: list[dict[str, Any]] = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        try:
+            records.append(json.loads(line))
+        except json.JSONDecodeError:
+            # 进程被杀可能留下半行，跳过而不是整份作废
+            continue
+    return records
+
+
+def _select_run(records: list[dict[str, Any]], run_id: str, path: Path) -> list[dict[str, Any]]:
+    """取出指定 run 的记录。
+
+    以 session 记录为分界；CLI 写的老 trace 没有 run_id，用序号兜底，
+    与 /trace 接口的分组规则保持一致。
+    """
+    groups: list[list[dict[str, Any]]] = []
+    for record in records:
+        if record.get("kind") == "session" or not groups:
+            groups.append([])
+        groups[-1].append(record)
+
+    for index, group in enumerate(groups):
+        head = group[0]
+        name = head.get("run_id") if head.get("kind") == "session" else None
+        if (name or f"run-{index + 1}") == run_id:
+            return group
+    raise ValueError(f"trace 里没有这一轮：{run_id}（{path}）")
+
+
 class Trace:
     def __init__(self, path: str | Path) -> None:
         self.path = Path(path)
@@ -136,23 +169,34 @@ class ReplayModel:
 
     如果本次运行的请求序列与记录不一致（消息条数不同），说明运行已经分叉，
     直接报错而不是继续用错位的响应——这正是回归测试想抓到的东西。
+
+    传入 run_id 时只回放该轮，并额外暴露这一轮的用户输入与起始消息快照，
+    供 Web 端在"新会话里重放这一轮"时重建上下文。
     """
 
-    def __init__(self, path: str | Path) -> None:
+    def __init__(self, path: str | Path, run_id: str | None = None) -> None:
         self.path = Path(path)
+        self.run_id = run_id
         self._steps: list[tuple[int, dict[str, Any]]] = []
         self._index = 0
+        self.initial_messages: list[dict[str, Any]] = []
+        self.user_text = ""
+
+        records = _read_records(self.path)
+        if run_id is not None:
+            records = _select_run(records, run_id, self.path)
 
         pending_count: int | None = None
-        for line in self.path.read_text(encoding="utf-8").splitlines():
-            if not line.strip():
-                continue
-            record = json.loads(line)
+        for record in records:
             if record.get("kind") == "model_request":
                 pending_count = int(record.get("message_count", 0))
+                if not self.initial_messages:
+                    self.initial_messages = list(record.get("messages") or [])
             elif record.get("kind") == "model_response" and pending_count is not None:
                 self._steps.append((pending_count, record))
                 pending_count = None
+            elif record.get("kind") == "user" and not self.user_text:
+                self.user_text = str(record.get("text") or "")
 
         if not self._steps:
             raise ValueError(f"trace 里没有可回放的模型响应：{self.path}")

@@ -101,6 +101,117 @@ async def _run_first_round(report: Report, client: httpx.AsyncClient, base: str)
     return session_id
 
 
+async def _interject_case(report: Report, client: httpx.AsyncClient, base: str) -> None:
+    """运行中补充指令：排队 → 下一轮注入 → 广播事件；结束后拒绝。"""
+    srv.ModelClient = lambda config: ScriptedModel(tool_then_answer(delay=0.2))
+    session_id = (await client.post("/api/sessions")).json()["id"]
+    started = (await client.post(f"/api/sessions/{session_id}/messages", json={"text": "先跑个命令"})).json()
+    run_id = started["run_id"]
+
+    queued = await client.post(f"/api/runs/{run_id}/interject", json={"text": "顺便看看 tests 目录"})
+    report.check(
+        "运行中插话被接受",
+        queued.status_code == 200 and queued.json()["queued"] == 1,
+        queued.text,
+    )
+
+    events: list[dict] = []
+    async with client.stream("GET", f"/api/sessions/{session_id}/events") as response:
+        async for line in response.aiter_lines():
+            if not line.startswith("data:"):
+                continue
+            payload = json.loads(line[5:].strip())
+            events.append(payload)
+            if payload["type"] == "approval_required":
+                async with httpx.AsyncClient(base_url=base, timeout=30) as other:
+                    await other.post(
+                        f"/api/runs/{run_id}/approval",
+                        json={"call_id": payload["call_id"], "approved": True},
+                    )
+            if payload["type"] == "run_end":
+                break
+
+    types = [event["type"] for event in events]
+    report.check("插话作为事件广播", "interject" in types, types)
+
+    detail = (await client.get(f"/api/sessions/{session_id}")).json()
+    users = [message["content"] for message in detail["messages"] if message["role"] == "user"]
+    report.check("插话进入会话历史", "顺便看看 tests 目录" in users, users)
+
+    late = await client.post(f"/api/runs/{run_id}/interject", json={"text": "太晚了"})
+    report.check("结束后插话被拒绝", late.status_code == 409, late.text)
+
+
+async def _replay_case(report: Report, client: httpx.AsyncClient, base: str) -> None:
+    """在新会话里重放某一轮：事件完整、不错位、历史对齐。"""
+    srv.ModelClient = lambda config: ScriptedModel(tool_then_answer())
+    session_id = (await client.post("/api/sessions")).json()["id"]
+    started = (await client.post(f"/api/sessions/{session_id}/messages", json={"text": "跑个命令"})).json()
+    run_id = started["run_id"]
+
+    events: list[dict] = []
+    async with client.stream("GET", f"/api/sessions/{session_id}/events") as response:
+        async for line in response.aiter_lines():
+            if not line.startswith("data:"):
+                continue
+            payload = json.loads(line[5:].strip())
+            events.append(payload)
+            if payload["type"] == "approval_required":
+                async with httpx.AsyncClient(base_url=base, timeout=30) as other:
+                    await other.post(
+                        f"/api/runs/{run_id}/approval",
+                        json={"call_id": payload["call_id"], "approved": True},
+                    )
+            if payload["type"] == "run_end":
+                break
+
+    reply = await client.post(f"/api/sessions/{session_id}/replay", json={"run_id": run_id})
+    body = reply.json()
+    report.check(
+        "回放接口返回新会话",
+        reply.status_code == 200 and body["session_id"] != session_id,
+        reply.text,
+    )
+
+    # 订阅晚于审批事件时，前端只能靠这个字段把"等待确认"的卡片补回来
+    pending: list[str] = []
+    for _ in range(60):
+        detail = (await client.get(f"/api/sessions/{body['session_id']}")).json()
+        pending = detail.get("pending_approvals") or []
+        if pending or detail["active_run"]["done"]:
+            break
+        await asyncio.sleep(0.05)
+    report.check("等待确认的调用能通过接口补回", pending == ["call_1"], pending)
+
+    replayed: list[dict] = []
+    async with client.stream("GET", f"/api/sessions/{body['session_id']}/events") as response:
+        async for line in response.aiter_lines():
+            if not line.startswith("data:"):
+                continue
+            payload = json.loads(line[5:].strip())
+            replayed.append(payload)
+            if payload["type"] == "approval_required":
+                async with httpx.AsyncClient(base_url=base, timeout=30) as other:
+                    await other.post(
+                        f"/api/runs/{body['run_id']}/approval",
+                        json={"call_id": payload["call_id"], "approved": True},
+                    )
+            if payload["type"] == "run_end":
+                break
+
+    errors = [event["message"] for event in replayed if event["type"] == "error"]
+    report.check("回放没有错位", not errors, errors)
+    report.check(
+        "回放跑到结束",
+        bool(replayed) and replayed[-1]["type"] == "run_end" and replayed[-1]["reason"] == "completed",
+        replayed[-1] if replayed else None,
+    )
+
+    detail = (await client.get(f"/api/sessions/{body['session_id']}")).json()
+    contents = [message["content"] for message in detail["messages"] if message["role"] == "user"]
+    report.check("回放会话保留了同一条用户输入", contents == ["跑个命令"], contents)
+
+
 async def _trace_cases(report: Report, client: httpx.AsyncClient, session_id: str) -> None:
     trace = (await client.get(f"/api/sessions/{session_id}/trace")).json()
     kinds = [record["kind"] for record in trace["runs"][0]["records"]]
@@ -155,6 +266,8 @@ async def _cases(report: Report) -> None:
     async with running_server(srv.app) as base:
         async with httpx.AsyncClient(base_url=base, timeout=30) as client:
             session_id = await _run_first_round(report, client, base)
+            await _interject_case(report, client, base)
+            await _replay_case(report, client, base)
             await _trace_cases(report, client, session_id)
             await _cancel_case(report, client, session_id)
 

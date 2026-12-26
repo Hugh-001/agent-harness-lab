@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { ChevronDown, ChevronRight, Loader2, X } from 'lucide-react'
+import { ChevronDown, ChevronRight, Loader2, RotateCcw, X } from 'lucide-react'
 
 import { cn } from '@/lib/utils'
 import type { TraceRecord, TraceRun } from '@/types'
@@ -146,10 +146,11 @@ type Props = {
   active: TraceRun | null
   loading: boolean
   onSelectRun: (runId: string) => void
+  onReplay: (runId: string) => void
   onClose: () => void
 }
 
-export function TracePanel({ runs, active, loading, onSelectRun, onClose }: Props) {
+export function TracePanel({ runs, active, loading, onSelectRun, onReplay, onClose }: Props) {
   const base = active?.started_at ?? active?.records[0]?.ts ?? 0
 
   return (
@@ -170,10 +171,25 @@ export function TracePanel({ runs, active, loading, onSelectRun, onClose }: Prop
             ))}
           </select>
         )}
+        {active && (
+          <button
+            type="button"
+            onClick={() => {
+              const ok = window.confirm(
+                '在新会话里重放这一轮？\n模型响应来自 trace，不花钱；工具会真实执行，需要逐条确认。',
+              )
+              if (ok) onReplay(active.run_id)
+            }}
+            className={cn('rounded p-1 text-muted-foreground hover:bg-muted', runs.length <= 1 && 'ml-auto')}
+            title="在新会话里重放这一轮"
+          >
+            <RotateCcw className="size-3.5" />
+          </button>
+        )}
         <button
           type="button"
           onClick={onClose}
-          className={cn('rounded p-1 text-muted-foreground hover:bg-muted', runs.length <= 1 && 'ml-auto')}
+          className={cn('rounded p-1 text-muted-foreground hover:bg-muted', !active && runs.length <= 1 && 'ml-auto')}
           title="收起轨迹"
         >
           <X className="size-3.5" />

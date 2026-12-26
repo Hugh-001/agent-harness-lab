@@ -20,6 +20,9 @@ export function applyEvent(items: ChatItem[], event: RunEvent): ChatItem[] {
       }
       return [...items, { kind: 'assistant', id: uid(), text: event.text }]
     }
+    case 'interject':
+      // 运行中补充的指令：不本地插入，等事件回来，刷新重连后也能还原
+      return [...items, { kind: 'user', id: uid(), text: event.text, interjected: true }]
     case 'tool_call':
       return [
         ...items,

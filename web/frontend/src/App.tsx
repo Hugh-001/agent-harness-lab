@@ -118,6 +118,7 @@ export default function App() {
         <Composer
           running={chat.running}
           onSend={(text) => void chat.send(text)}
+          onInterject={(text) => void chat.interject(text)}
           onCancel={() => void chat.cancel()}
         />
       </div>
@@ -128,6 +129,7 @@ export default function App() {
           active={trace.active}
           loading={trace.loading}
           onSelectRun={trace.select}
+          onReplay={(runId) => void chat.replayRun(runId)}
           onClose={() => setTraceOpen(false)}
         />
       )}

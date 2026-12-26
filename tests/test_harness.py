@@ -352,13 +352,118 @@ async def _sandbox_case(report: Report) -> None:
         Path("/tmp/harness-sandbox-probe.txt").unlink(missing_ok=True)
 
 
+async def _steering_case(report: Report) -> None:
+    """运行中插话：每轮开始前注入，且必须排在工具结果之后。"""
+    steps = [
+        {
+            "text": "先记一条笔记。",
+            "tool_calls": [ToolCall("c1", "note", {"text": "x"})],
+            "finish_reason": "tool_calls",
+        },
+        {"text": "按补充的指令收尾。"},
+    ]
+    queue = ["顺便把 tests 目录也看一下"]
+    turns = {"count": 0}
+
+    async def steering() -> str | None:
+        # 第一次问（第 1 轮）还没插话，模拟"用户在第一轮跑起来之后才补充"
+        turns["count"] += 1
+        return queue.pop(0) if turns["count"] >= 2 and queue else None
+
+    registry = ToolRegistry()
+    registry.register(_note)
+    context = Context("s")
+    agent = Agent(
+        model=ScriptedModel(steps),
+        tools=registry,
+        context=context,
+        max_turns=3,
+        steering=steering,
+    )
+    events = [event async for event in agent.run("开始")]
+
+    contents = [(message.role, message.content) for message in context.messages]
+    users = [text for role, text in contents if role == "user"]
+    report.check("插话被注入历史", "顺便把 tests 目录也看一下" in users, users)
+
+    tool_index = next(
+        (index for index, (role, _) in enumerate(contents) if role == "tool"), -1
+    )
+    steering_index = next(
+        (index for index, (_, text) in enumerate(contents) if text == "顺便把 tests 目录也看一下"),
+        -1,
+    )
+    report.check(
+        "插话排在工具结果之后，不破坏消息配对",
+        tool_index >= 0
+        and steering_index > tool_index
+        and all(
+            message.role != "tool"
+            or (index > 0 and context.messages[index - 1].role == "assistant")
+            for index, message in enumerate(context.messages)
+        ),
+        contents,
+    )
+    report.check("插话后主流程正常结束", any(isinstance(event, TurnEnd) for event in events))
+
+
+async def _replay_run_case(report: Report) -> None:
+    """按 run_id 回放单轮：能选中该轮的记录、拿到起点快照并跑通。"""
+    path = temp_dir() / "runs.jsonl"
+    trace = Trace(path)
+
+    def build(model, context: Context) -> Agent:
+        return Agent(model=model, tools=ToolRegistry(), context=context, max_turns=2)
+
+    trace.write("session", run_id="r1", model="x", max_turns=2)
+    first = TracedAgent(build(TracedModel(ScriptedModel([{"text": "第一轮完成"}]), trace), Context("s")), trace)
+    [event async for event in first.run("第一轮任务")]
+
+    trace.write("session", run_id="r2", model="x", max_turns=2)
+    second = TracedAgent(
+        build(TracedModel(ScriptedModel([{"text": "第二轮完成"}]), trace), Context("s")), trace
+    )
+    [event async for event in second.run("第二轮任务")]
+    trace.close()
+
+    replay = ReplayModel(path, "r2")
+    report.check(
+        "按 run_id 选中指定轮次",
+        replay.user_text == "第二轮任务" and len(replay.initial_messages) == 2,
+        (replay.user_text, replay.initial_messages),
+    )
+
+    context = Context.from_dict(
+        {
+            "system_prompt": "s",
+            "messages": replay.initial_messages[:-1],
+            "max_tokens": 10**7,
+        }
+    )
+    agent = Agent(model=replay, tools=ToolRegistry(), context=context, max_turns=2, summarize=False)
+    events = [event async for event in agent.run("第二轮任务")]
+    report.check(
+        "按 run 回放能跑通",
+        any(isinstance(event, TextDelta) and "第二轮" in event.text for event in events),
+        [type(event).__name__ for event in events],
+    )
+
+    try:
+        ReplayModel(path, "nope")
+        report.check("不存在的 run 报错", False, "没有抛异常")
+    except ValueError:
+        report.check("不存在的 run 报错", True)
+
+
 async def _cases(report: Report) -> None:
     await _tools_case(report)
     await _lock_case(report)
     await _context_case(report)
     await _summary_case(report)
+    await _steering_case(report)
     await _session_case(report)
     await _trace_case(report)
+    await _replay_run_case(report)
     await _gate_case(report)
     await _sandbox_case(report)
 

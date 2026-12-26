@@ -38,6 +38,7 @@ from harness import (
     ErrorEvent,
     McpManager,
     ModelClient,
+    ReplayModel,
     TextDelta,
     ToolCallEvent,
     ToolRegistry,
@@ -125,6 +126,8 @@ class RunState:
     reason: str = ""
     gate: ApprovalGate | None = None
     task: asyncio.Task[None] | None = None
+    # 运行中插话的队列，由 _pump 在每轮开始前取走
+    pending: list[str] = field(default_factory=list)
     _cond: asyncio.Condition = field(default_factory=asyncio.Condition, repr=False)
 
     @property
@@ -241,22 +244,48 @@ def _derive_title(session: SessionRuntime, text: str) -> None:
     session.title = first_line[:40]
 
 
+def _replay_context(replay: ReplayModel) -> Context:
+    """用记录里的起始消息重建上下文，保证回放的请求与当时一致。
+
+    max_tokens 给足、且回放时不做摘要：多出一次模型调用就会与记录错位。
+    """
+    snapshot = replay.initial_messages
+    system_text = make_system_prompt(WORKSPACE)
+    if snapshot and snapshot[0].get("role") == "system":
+        system_text = str(snapshot[0].get("content") or system_text)
+
+    # 快照末尾就是这一轮的用户输入，交给 Agent.run(prompt) 追加，避免重复
+    history = snapshot[:-1] if snapshot and snapshot[-1].get("role") == "user" else snapshot
+    return Context.from_dict(
+        {"system_prompt": system_text, "messages": history, "max_tokens": 10**7}
+    )
+
+
 # ---------------------------------------------------------------- run 执行
 
 
-async def _pump(session: SessionRuntime, run: RunState, prompt: str) -> None:
+async def _pump(
+    session: SessionRuntime,
+    run: RunState,
+    prompt: str,
+    *,
+    model: Any | None = None,
+    context: Context | None = None,
+) -> None:
     """跑完一整轮对话，把事件写进 run 的缓冲。
 
     这个 task 独立于 HTTP 连接：浏览器断线不影响执行，
-    重连后凭 seq 补齐即可。
+    重连后凭 seq 补齐即可。传 model 时走回放（不访问网络、不做摘要）。
     """
+    if context is not None:
+        session.context = context
     config = build_model_config()
     trace = Trace(session.trace_path)
     trace.write(
         "session",
         run_id=run.id,
         workspace=str(WORKSPACE),
-        model=config.model,
+        model="replay" if model is not None else config.model,
         max_turns=MAX_TURNS,
         system_prompt=session.context.system_prompt,
     )
@@ -276,6 +305,16 @@ async def _pump(session: SessionRuntime, run: RunState, prompt: str) -> None:
     gate = ApprovalGate(on_request=on_request, timeout=APPROVAL_TIMEOUT)
     run.gate = gate
 
+    async def drain_pending() -> str | None:
+        """每轮开始前取走插话，并作为事件广播出去（刷新页面也能看到）。"""
+        if not run.pending:
+            return None
+        text = "\n\n".join(run.pending)
+        run.pending.clear()
+        await run.publish({"type": "interject", "text": text})
+        trace.write("steering", text=text)
+        return text
+
     registry = ToolRegistry(approve=gate)
     register_builtin(registry, WORKSPACE)
     # MCP 连接是进程级的（见 lifespan），这里只是把工具挂到本轮的注册表上
@@ -285,11 +324,13 @@ async def _pump(session: SessionRuntime, run: RunState, prompt: str) -> None:
         except Exception as exc:
             await run.publish({"type": "error", "message": f"MCP 工具注册失败：{exc}"})
     agent = Agent(
-        model=TracedModel(ModelClient(config), trace),
+        model=TracedModel(model if model is not None else ModelClient(config), trace),
         tools=registry,
         context=session.context,
         max_turns=MAX_TURNS,
-        summarize=summary_enabled(),
+        # 回放时任何额外模型调用都会让请求序列与记录错位，所以关掉摘要
+        summarize=False if model is not None else summary_enabled(),
+        steering=drain_pending,
     )
     traced = TracedAgent(agent, trace)
 
@@ -327,6 +368,14 @@ class ApprovalIn(BaseModel):
     call_id: str
     approved: bool
     remember: bool = False
+
+
+class InterjectIn(BaseModel):
+    text: str = Field(min_length=1, description="运行中追加的指令")
+
+
+class ReplayIn(BaseModel):
+    run_id: str = Field(description="要回放的 trace 轮次")
 
 
 mcp_manager: McpManager | None = None
@@ -384,6 +433,11 @@ async def get_session(session_id: str) -> dict[str, Any]:
             {"id": active.id, "last_seq": active.last_seq, "done": active.done}
             if active is not None
             else None
+        ),
+        # 正在等确认的调用。前端可能订阅晚了（回放、刷新页面），
+        # approval_required 事件已经错过，只能靠这个字段把卡片状态补回来
+        "pending_approvals": (
+            list(active.gate.pending) if active is not None and active.gate is not None else []
         ),
     }
 
@@ -446,6 +500,48 @@ async def cancel_run(run_id: str) -> dict[str, Any]:
     if run.task is not None:
         run.task.cancel()
     return {"cancelled": True}
+
+
+@app.post("/api/sessions/{session_id}/replay")
+async def replay_run(session_id: str, body: ReplayIn) -> dict[str, Any]:
+    """在新会话里重放某一轮：模型响应来自 trace，工具会真实执行。
+
+    放新会话是刻意的——回放结果要和原记录并排比对，不能污染原历史。
+    """
+    session = store.get(session_id)
+    if session.running:
+        raise HTTPException(status_code=409, detail="该会话正在运行，等它结束再回放")
+
+    try:
+        replay = ReplayModel(session.trace_path, body.run_id)
+    except (OSError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=f"无法回放：{exc}") from exc
+
+    prompt = replay.user_text.strip()
+    if not prompt:
+        raise HTTPException(status_code=400, detail="这条记录里没有用户输入，无法确定回放起点")
+
+    target = store.create()
+    target.title = f"回放 {body.run_id[:8]}"
+    target.context = _replay_context(replay)
+
+    run = RunState(id=uuid.uuid4().hex, session_id=target.id)
+    target.run = run
+    run.task = asyncio.create_task(_pump(target, run, prompt, model=replay, context=target.context))
+    return {"session_id": target.id, "run_id": run.id}
+
+
+@app.post("/api/runs/{run_id}/interject")
+async def interject(run_id: str, body: InterjectIn) -> dict[str, Any]:
+    """运行中补充指令：排队到下一轮开始前注入，不新开 run。"""
+    run = store.find_run(run_id)
+    if run.done:
+        raise HTTPException(status_code=409, detail="这一轮已经结束，请直接发新消息")
+    text = body.text.strip()
+    if not text:
+        raise HTTPException(status_code=400, detail="补充内容不能为空")
+    run.pending.append(text)
+    return {"accepted": True, "queued": len(run.pending)}
 
 
 def _group_trace(path: Path) -> list[dict[str, Any]]:

@@ -60,6 +60,14 @@ export function useChat() {
         const history = itemsFromMessages(detail.messages)
         const active = detail.active_run
         if (active && !active.done) {
+          // 订阅只能拿到 last_seq 之后的事件；已经发出的 approval_required 会错过，
+          // 所以用服务端的 pending_approvals 把卡片状态补回来
+          const pending = new Set(detail.pending_approvals ?? [])
+          for (const [index, item] of history.entries()) {
+            if (item.kind === 'tool' && pending.has(item.callId)) {
+              history[index] = { ...item, status: 'awaiting' }
+            }
+          }
           // 只补发未读事件：已经在跑的输出早于 last_seq，历史里还看不到
           history.push({
             kind: 'notice',
@@ -156,6 +164,38 @@ export function useChat() {
     }
   }, [runId])
 
+  /** 运行中补充指令：排队到下一轮开始前，不打断当前执行。 */
+  const interject = useCallback(
+    async (text: string) => {
+      const content = text.trim()
+      if (!content || !runId) return
+      try {
+        await api.interject(runId, content)
+        setError(null)
+      } catch (exc) {
+        setError(String(exc))
+      }
+    },
+    [runId],
+  )
+
+  /** 在新会话里重放某一轮：模型响应来自 trace，工具真实执行。 */
+  const replayRun = useCallback(
+    async (targetRunId: string) => {
+      const sid = sessionRef.current
+      if (!sid) return
+      try {
+        const result = await api.replay(sid, targetRunId)
+        setError(null)
+        await open(result.session_id)
+        void refresh()
+      } catch (exc) {
+        setError(String(exc))
+      }
+    },
+    [open, refresh],
+  )
+
   useEffect(() => {
     void (async () => {
       try {
@@ -181,6 +221,8 @@ export function useChat() {
     open,
     create,
     send,
+    interject,
+    replayRun,
     approve,
     cancel,
   }

@@ -28,10 +28,12 @@ export type SessionDetail = {
   stats: { messages: number; tokens: number; compactions: number }
   messages: RawMessage[]
   active_run: { id: string; last_seq: number; done: boolean } | null
+  pending_approvals: string[]
 }
 
 export type RunEvent =
   | { type: 'turn_start'; turn: number }
+  | { type: 'interject'; text: string }
   | { type: 'text'; text: string }
   | ({ type: 'tool_call' } & ToolCallPayload)
   | {
@@ -66,7 +68,7 @@ export type ToolItem = {
   dangerous?: boolean
 }
 export type ChatItem =
-  | { kind: 'user'; id: string; text: string }
+  | { kind: 'user'; id: string; text: string; interjected?: boolean }
   | { kind: 'assistant'; id: string; text: string }
   | ToolItem
   | { kind: 'notice'; id: string; text: string; tone: 'info' | 'error' }
