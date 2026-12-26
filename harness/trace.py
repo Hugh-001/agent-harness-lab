@@ -1,0 +1,162 @@
+"""trace 层：把一次运行写成 JSONL，兼顾调试与离线回放。
+
+三个部件，都不侵入核心：
+- Trace          追加写 JSONL，每行一条记录，写完即 flush
+- TracedModel    包在模型外层，记录每次请求与响应
+- TracedAgent    包在循环外层，记录用户输入与事件
+- ReplayModel    读回 model_response 记录，离线重跑同一场对话
+
+事件序列 + 模型响应足以完整重建一场对话，所以回放不需要联网。
+"""
+
+from __future__ import annotations
+
+import json
+import time
+import uuid
+from dataclasses import fields, is_dataclass
+from datetime import datetime
+from pathlib import Path
+from typing import Any, AsyncIterator
+
+from .agent import Agent
+from .model import ModelError
+from .protocol import Message, ModelDone, ModelEvent, ModelResponse, TextDelta, ToolCall, ToolSpec
+
+
+def encode(value: Any) -> Any:
+    """把 dataclass / 列表 / 字典递归转成可 JSON 化的结构。"""
+    if is_dataclass(value) and not isinstance(value, type):
+        return {item.name: encode(getattr(value, item.name)) for item in fields(value)}
+    if isinstance(value, (list, tuple)):
+        return [encode(item) for item in value]
+    if isinstance(value, dict):
+        return {str(key): encode(item) for key, item in value.items()}
+    return value
+
+
+def new_trace_path(directory: str | Path) -> Path:
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    return Path(directory) / f"{stamp}-{uuid.uuid4().hex[:6]}.jsonl"
+
+
+class Trace:
+    def __init__(self, path: str | Path) -> None:
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._handle = self.path.open("a", encoding="utf-8")
+
+    def write(self, kind: str, **data: Any) -> None:
+        record = {"ts": round(time.time(), 3), "kind": kind}
+        record.update(encode(data))
+        self._handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+        # 每行都 flush：进程被 Ctrl-C 打断或崩溃时，trace 仍然可用
+        self._handle.flush()
+
+    def close(self) -> None:
+        if not self._handle.closed:
+            self._handle.close()
+
+
+class TracedModel:
+    """记录模型请求与响应。请求记录同时用于回放时的错位检测。"""
+
+    def __init__(self, inner: Any, trace: Trace) -> None:
+        self.inner = inner
+        self.trace = trace
+
+    async def stream(self, messages: list[Message], tools: list[ToolSpec]) -> AsyncIterator[ModelEvent]:
+        started = time.monotonic()
+        self.trace.write(
+            "model_request",
+            message_count=len(messages),
+            messages=messages,
+            tool_names=[tool.name for tool in tools],
+        )
+        try:
+            async for item in self.inner.stream(messages, tools):
+                if isinstance(item, ModelDone):
+                    self.trace.write(
+                        "model_response",
+                        duration_ms=int((time.monotonic() - started) * 1000),
+                        **encode(item.response),
+                    )
+                yield item
+        except Exception as exc:
+            self.trace.write(
+                "model_error",
+                duration_ms=int((time.monotonic() - started) * 1000),
+                error=f"{type(exc).__name__}: {exc}",
+            )
+            raise
+
+
+class TracedAgent:
+    """记录用户输入与事件。
+
+    TextDelta 不单独落盘——完整文本已经记在 model_response 里，
+    逐 token 记录只会让文件膨胀几十倍。
+    """
+
+    def __init__(self, agent: Agent, trace: Trace) -> None:
+        self.agent = agent
+        self.trace = trace
+
+    async def run(self, prompt: str) -> AsyncIterator[Any]:
+        self.trace.write("user", text=prompt)
+        try:
+            async for event in self.agent.run(prompt):
+                if not isinstance(event, TextDelta):
+                    self.trace.write("event", event_type=type(event).__name__, **encode(event))
+                yield event
+        except BaseException as exc:  # 中断也要留下痕迹
+            self.trace.write("interrupted", error=f"{type(exc).__name__}: {exc}")
+            raise
+
+
+class ReplayModel:
+    """按 trace 里的 model_response 顺序回放，不访问网络。
+
+    如果本次运行的请求序列与记录不一致（消息条数不同），说明运行已经分叉，
+    直接报错而不是继续用错位的响应——这正是回归测试想抓到的东西。
+    """
+
+    def __init__(self, path: str | Path) -> None:
+        self.path = Path(path)
+        self._steps: list[tuple[int, dict[str, Any]]] = []
+        self._index = 0
+
+        pending_count: int | None = None
+        for line in self.path.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            record = json.loads(line)
+            if record.get("kind") == "model_request":
+                pending_count = int(record.get("message_count", 0))
+            elif record.get("kind") == "model_response" and pending_count is not None:
+                self._steps.append((pending_count, record))
+                pending_count = None
+
+        if not self._steps:
+            raise ValueError(f"trace 里没有可回放的模型响应：{self.path}")
+
+    async def stream(self, messages: list[Message], tools: list[ToolSpec]) -> AsyncIterator[ModelEvent]:
+        if self._index >= len(self._steps):
+            raise ModelError("回放记录已用尽：本次运行比记录多出一次模型调用")
+        expected, record = self._steps[self._index]
+        if len(messages) != expected:
+            raise ModelError(
+                f"回放错位：第 {self._index + 1} 次请求的消息数为 {len(messages)}，"
+                f"记录为 {expected}，本次运行已经与 trace 分叉"
+            )
+        self._index += 1
+
+        response = ModelResponse(
+            content=record.get("content", ""),
+            tool_calls=[ToolCall(**item) for item in record.get("tool_calls", [])],
+            finish_reason=record.get("finish_reason", ""),
+            usage=record.get("usage", {}),
+        )
+        if response.content:
+            yield TextDelta(response.content)
+        yield ModelDone(response)

@@ -1,6 +1,7 @@
 # 忽略某类文件
 *.log
 *.tmp
+*.pyc
 
 # 忽略目录（末尾加 /）
 temp/
@@ -14,3 +15,11 @@ test/
 
 # 忽略根目录下的文件/目录（开头加 /）
 /.env
+
+# Python
+__pycache__/
+.venv/
+
+# 运行期产物
+traces/
+sessions/

@@ -1,0 +1,2 @@
+openai>=1.40,<4
+pydantic>=2.6,<3

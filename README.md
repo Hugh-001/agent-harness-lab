@@ -1,1 +1,199 @@
 # agent-harness-lab
+
+通用 agent 的 harness 核心：一个可跑通、可替换模型、可扩展工具、可调优上下文的最小实现。
+
+不做框架，只做骨架——循环、工具、上下文三件事的边界划清楚，上层接 CLI / Web / SDK 都不用改核心。
+
+## 设计
+
+依赖单向向下，`protocol.py` 是唯一契约，不认识任何 provider：
+
+```
+        agent.py          循环 · 停止条件 · 并行工具 · 事件输出
+       /        \
+ model.py     tools.py   provider 适配 | 声明·注册·审批·执行
+       \        /
+      protocol.py        消息 / 工具声明 / 工具结果 / 事件
+            |
+      context.py         历史 · token 预算 · 压缩
+
+  trace.py               侧挂层：包装 model / agent，不改动核心
+```
+
+| 模块 | 唯一职责 | 不该出现的东西 |
+|---|---|---|
+| `harness/protocol.py` | 消息、工具声明、工具结果、模型响应、事件的纯数据定义 | IO、provider 字段、业务逻辑 |
+| `harness/model.py` | openai SDK 调用、消息编码、`tool_calls` 增量拼接、异常归一化 | 循环控制、工具执行、上下文裁剪 |
+| `harness/tools.py` | pydantic schema、注册表、审批、超时、截断、内置工具 | 模型调用 |
+| `harness/context.py` | 历史容器、token 估算、三级压缩 | 循环逻辑 |
+| `harness/agent.py` | 循环、停止条件、并行调度、中断收尾、yield 事件 | print、provider 格式 |
+| `harness/trace.py` | JSONL 落盘、模型/事件包装、离线回放 | 业务逻辑、网络调用 |
+| `harness/session.py` | 会话快照读写：JSON 序列化 + 原子替换 | 循环逻辑、网络调用 |
+| `cli.py` | 事件渲染、审批交互、trace 开关、会话续跑、配置装配 | 业务逻辑 |
+
+## 快速开始
+
+需要 Python 3.10+。
+
+```bash
+python3 -m venv .venv
+.venv/bin/pip install -r requirements.txt
+```
+
+在 `.env` 里填 key（默认走 DeepSeek，其它 OpenAI 兼容服务改 `OPENAI_BASE_URL` / `OPENAI_MODEL`）：
+
+```bash
+OPENAI_API_KEY=sk-xxx
+```
+
+运行：
+
+```bash
+.venv/bin/python cli.py                        # 交互模式
+.venv/bin/python cli.py "统计当前目录的代码行数"  # 单次任务
+```
+
+## 事件流
+
+`Agent.run()` 不打印任何东西，只 `yield` 事件。CLI 的渲染层、将来的 Web UI 和 SDK 共用同一个循环。
+
+| 事件 | 含义 |
+|---|---|
+| `TurnStart` | 新的一轮开始（一次模型调用 + 其触发的工具） |
+| `TextDelta` | 模型输出的文本增量 |
+| `ToolCallEvent` | 即将执行的工具调用 |
+| `ToolResultEvent` | 工具结果（`is_error` 标记失败） |
+| `ErrorEvent` | 可展示的错误（模型失败、输出被截断等） |
+| `TurnEnd` | 本轮结束，`reason` 为 `assistant` / `max_turns` / `truncated` / `error` |
+
+调用模板：
+
+```python
+async for event in agent.run("任务"):
+    ...
+```
+
+## 工具
+
+工具参数用 pydantic 模型定义，一份定义同时提供 JSON schema、运行时校验和 IDE 补全：
+
+```python
+class GrepArgs(BaseModel):
+    """在文件里搜索文本。"""          # 类 docstring -> 工具描述
+
+    pattern: str = Field(description="正则表达式")        # Field -> 参数描述
+    path: str = Field(default=".", description="搜索范围")
+
+
+@registry.register
+def grep(args: GrepArgs) -> str:
+    ...
+```
+
+模型转发的参数会先经过 `model_validate`：字段缺失、类型不符、超出 `ge`/`le` 范围都会在**执行前**被拦住，失败原因作为工具结果回灌，模型能看到具体哪个字段错了并自行修正。
+
+内置四个工具：`bash`、`read_file`、`write_file`、`edit_file`。后三个限制在 workspace 内，越界直接拒绝；`edit_file` 要求 `old_string` 唯一匹配，避免误改。
+
+### 审批
+
+`ToolRegistry(approve=...)` 是异步钩子，返回 `False` 时拒绝执行。拒绝不会中断循环，而是把"用户拒绝"作为工具结果回灌给模型，让模型自己换方案。
+
+CLI 的实现策略：
+
+| 场景 | 行为 |
+|---|---|
+| `read_file` | 直接放行 |
+| 交互终端里的其余工具 | 逐条确认，`y` 允许 / `n` 拒绝 / `a` 本会话内该工具总是允许 |
+| 非交互（脚本、CI、管道） | 默认拒绝，需显式设置 `AGENT_AUTO_APPROVE=1` |
+
+`bash` 命令里命中 `rm -rf /`、`sudo`、`mkfs`、`dd if=` 等模式时会额外标红，但仍由用户决定。
+
+## 上下文压缩
+
+`context.py` 三级收敛，每一步都只在前一步不够时才触发：
+
+1. 旧的工具结果截断成摘要（保留消息结构）
+2. 按"完整单元"从最早处丢弃（assistant 与它的全部 tool 结果一起丢，避免孤立 tool 消息）
+3. 极端情况下连最近的工具结果也截断
+
+被丢弃时插入一条 `[上下文压缩]` 标记，让模型知道历史不完整。
+
+## 中断处理
+
+Ctrl-C 打断后，`Agent` 会补一条 `[本轮被中断，未生成完整回复]` 的 assistant 消息，保证历史里不会出现连续 user 消息或孤立 tool 消息，下一轮请求不会因此被接口拒绝。
+
+## Trace 与回放
+
+`--trace` 会把整场运行写成 JSONL，一行一条记录，写完即 flush，进程被打断也不会丢：
+
+```bash
+.venv/bin/python cli.py --trace "统计当前目录的代码行数"
+# trace: traces/20261226-184209-260abc.jsonl
+```
+
+记录类型：
+
+| kind | 内容 |
+|---|---|
+| `session` | workspace、模型名、system prompt、max_turns |
+| `user` | 用户输入 |
+| `model_request` | 发给模型的消息、当时的工具清单、消息条数 |
+| `model_response` | 完整回复、tool_calls、finish_reason、usage、耗时 |
+| `event` | `TurnStart` / `ToolCallEvent` / `ToolResultEvent` / `TurnEnd` |
+| `model_error` / `interrupted` | 调用失败或人为中断 |
+
+`TextDelta` 不落盘——完整文本已在 `model_response` 里，逐 token 记录只会让文件膨胀几十倍。
+
+有了 trace 就能离线复跑，不花 token、不联网：
+
+```bash
+AGENT_AUTO_APPROVE=1 .venv/bin/python cli.py --replay traces/20261226-184209-260abc.jsonl "统计当前目录的代码行数"
+```
+
+回放时模型响应来自记录，**工具会真实执行**——所以它验证的正是"同样的对话，工具行为是否仍然一致"。如果本次运行的请求序列与记录分叉（比如工具结果变了导致模型看到的消息条数不同），回放会直接报 `回放错位`，而不是悄悄用错位的响应。
+
+## 会话续跑
+
+`--session` 指定一个会话文件：不存在就新建，存在就恢复历史，每轮结束后写回。
+
+```bash
+.venv/bin/python cli.py --session sessions/main.json "记住：项目代号是 Starling"
+# 收到。
+
+.venv/bin/python cli.py --session sessions/main.json "项目代号是什么？"
+# 已恢复会话：3 条消息
+# Starling。
+```
+
+存储格式是单个 JSON：元信息（workspace、模型、创建/更新时间）+ 完整消息历史（含 `tool_calls` 与工具结果）+ 压缩计数。只存上下文，不存模型和工具配置——那些属于运行时装配，换环境时不该被旧会话绑死。
+
+写入用临时文件 + `os.replace` 原子替换，写到一半被打断也不会损坏已有会话。文件损坏或版本不兼容时抛 `SessionError`，不会静默丢历史。
+
+## 环境变量
+
+| 变量 | 默认值 | 说明 |
+|---|---|---|
+| `OPENAI_API_KEY` | 无 | 必填 |
+| `OPENAI_BASE_URL` | `https://api.deepseek.com/v1` | OpenAI 兼容端点 |
+| `OPENAI_MODEL` | `deepseek-chat` | 模型名 |
+| `AGENT_WORKSPACE` | `.` | 工具可操作的根目录 |
+| `AGENT_MAX_TOKENS` | `32000` | 上下文预算 |
+| `AGENT_MAX_TURNS` | `24` | 单次请求最多几轮 |
+| `AGENT_AUTO_APPROVE` | 未设置 | 设为 `1` 时非交互环境放行所有工具 |
+| `AGENT_INCLUDE_USAGE` | `1` | 设为 `0` 时不发送 `stream_options`（部分网关不认） |
+| `AGENT_TRACE_DIR` | `traces` | trace 输出目录；设置后即使不加 `--trace` 也会落盘 |
+| `AGENT_SESSION` | 无 | 默认会话文件路径，等价于 `--session` |
+
+## 已知限制
+
+- **没有沙箱**：`bash` 可以逃出 workspace。文件工具做了路径守卫，但 shell 没有，接生产前必须补 bwrap / docker 或命令白名单。
+- **并行工具可能撞同一文件**：同一轮多个写操作会并发执行，需要按 path 加锁或串行化。
+- **token 估算靠字符数**：中日韩字符按 1 token/字、其余按 4 字符/token 粗估，误差可能 20% 以上。
+- **嵌套参数模型未被充分验证**：pydantic 遇到嵌套模型会生成 `$defs` + `$ref`，部分 OpenAI 兼容网关对 `$ref` 支持不完整。
+
+## 下一步
+
+1. 按 path 串行化写类工具
+2. 用 trace 攒回归用例集：固定 fixture + 断言工具结果与事件序列
+3. `tiktoken` 计量替代字符估算
+4. `bash` 沙箱
