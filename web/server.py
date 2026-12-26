@@ -419,14 +419,57 @@ async def cancel_run(run_id: str) -> dict[str, Any]:
     return {"cancelled": True}
 
 
+def _group_trace(path: Path) -> list[dict[str, Any]]:
+    """把 JSONL 按 run 切成组。
+
+    同一文件里 run 是串行追加的，遇到 session 记录就是新 run 的起点；
+    CLI 写的老 trace 没有 run_id，用序号兜底。
+    运行中调用可能读到还没写完的半行，跳过而不是让接口 500。
+    """
+    runs: list[dict[str, Any]] = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        try:
+            record = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+
+        if record.get("kind") == "session":
+            runs.append(
+                {
+                    "run_id": record.get("run_id") or f"run-{len(runs) + 1}",
+                    "started_at": record.get("ts"),
+                    "model": record.get("model"),
+                    "records": [record],
+                }
+            )
+            continue
+
+        if not runs:
+            runs.append(
+                {
+                    "run_id": f"run-{len(runs) + 1}",
+                    "started_at": record.get("ts"),
+                    "model": None,
+                    "records": [],
+                }
+            )
+        runs[-1]["records"].append(record)
+    return runs
+
+
 @app.get("/api/sessions/{session_id}/trace")
-async def get_trace(session_id: str) -> dict[str, Any]:
+async def get_trace(session_id: str, run_id: str | None = None) -> dict[str, Any]:
     session = store.get(session_id)
     path = session.trace_path
     if not path.exists():
-        raise HTTPException(status_code=404, detail="该会话还没有 trace 记录")
-    records = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
-    return {"path": str(path), "records": records}
+        # 还没跑过不算错误，前端拿空列表渲染引导文案
+        return {"path": str(path), "runs": []}
+    runs = _group_trace(path)
+    if run_id is not None:
+        runs = [item for item in runs if item["run_id"] == run_id]
+    return {"path": str(path), "runs": runs}
 
 
 # 生产模式下由 FastAPI 直接托管打包好的前端；开发时走 vite 代理

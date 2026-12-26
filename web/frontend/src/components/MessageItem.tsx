@@ -1,16 +1,19 @@
+import type { Theme } from '@/hooks/useTheme'
 import { cn } from '@/lib/utils'
 import type { ChatItem } from '@/types'
 
+import { Markdown } from './Markdown'
 import { ToolCard } from './ToolCard'
 
 type Props = {
   item: ChatItem
+  theme: Theme
   /** 最后一条且正在运行时才显示光标 */
   streaming: boolean
   onApprove: (callId: string, approved: boolean, remember: boolean) => void
 }
 
-export function MessageItem({ item, streaming, onApprove }: Props) {
+export function MessageItem({ item, theme, streaming, onApprove }: Props) {
   if (item.kind === 'user') {
     return (
       <div className="flex justify-end">
@@ -23,8 +26,8 @@ export function MessageItem({ item, streaming, onApprove }: Props) {
 
   if (item.kind === 'assistant') {
     return (
-      <div className="text-sm leading-relaxed whitespace-pre-wrap">
-        {item.text}
+      <div>
+        <Markdown text={item.text} theme={theme} />
         {streaming && (
           <span className="ml-0.5 inline-block h-3.5 w-1.5 translate-y-0.5 animate-pulse rounded-sm bg-foreground/60 align-baseline" />
         )}

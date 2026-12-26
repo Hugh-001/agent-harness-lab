@@ -215,7 +215,7 @@ cd web/frontend && npm run build && cd -
 .venv/bin/uvicorn web.server:app --port 8000     # http://127.0.0.1:8000
 ```
 
-界面能力：流式输出（逐 token 追加）、工具卡片（参数 / 结果 / 耗时 / 失败标红）、审批按钮（允许 / 拒绝 / 本会话总是允许）、明亮与黑暗主题（跟随系统，可手动切换并记忆）、会话列表与历史回放。
+界面能力：流式输出（逐 token 追加）、Markdown 渲染与代码高亮、工具卡片（参数 / 结果 / 耗时 / 失败标红）、审批按钮（允许 / 拒绝 / 本会话总是允许）、明亮与黑暗主题（跟随系统，可手动切换并记忆）、会话列表与历史回放、运行轨迹面板（右侧可折叠）。
 
 ### 接口
 
@@ -228,7 +228,7 @@ cd web/frontend && npm run build && cd -
 | `GET` | `/api/sessions/{id}/events` | SSE 事件流，`?after=<seq>` 从指定序号补发 |
 | `POST` | `/api/runs/{id}/approval` | 回填审批结果 |
 | `POST` | `/api/runs/{id}/cancel` | 取消本轮 |
-| `GET` | `/api/sessions/{id}/trace` | 该会话的 trace JSONL |
+| `GET` | `/api/sessions/{id}/trace` | 按 run 分组的 trace 记录，`?run_id=` 可只看单轮 |
 
 三条约束决定了这套接口的形状：
 
@@ -238,7 +238,52 @@ cd web/frontend && npm run build && cd -
 
 审批事件 (`approval_required`) 只是普通事件的一条：`ApprovalGate` 先把它发出去，再 `await` 一个 Future；前端 `POST` 回填后 `Future` 被唤醒，工具才真正执行。超时（默认 300 秒）按拒绝处理，用户关掉页面不会把 run 永久挂住。
 
+### 轨迹面板
+
+右上角面板按钮打开，右侧出现这一轮的完整时间线：
+
+| 记录 | 面板上显示什么 |
+|---|---|
+| `运行开始` | 模型名、`max_turns` |
+| `模型请求` | 消息条数、当时携带的工具清单；展开能看到发给模型的完整消息 |
+| `模型响应` | 耗时、`finish_reason`、token 数、工具调用个数 |
+| `调用 bash` / `结果` | 参数、退出码与输出、耗时、失败标红 |
+| `第 N 轮开始` / `结束` | 轮次与结束原因 |
+
+点任意一行展开原始 JSON——排查"模型为什么这么答"时，看的是 `模型请求` 里当时到底发了哪些消息，而不是猜。一个会话跑过多轮时，右上角下拉可以切换查看。
+
+数据直接读 `traces/session-<id>.jsonl`，没有第二份结构：后端按 `session` 记录切分 run（CLI 写的老 trace 没有 `run_id`，用序号兜底），运行中读到写了一半的行会跳过而不是报 500。面板打开且 run 正在跑时每 2 秒补一次，所以能看到已经发生的模型调用——但逐 token 文本不落盘，文本只在 `模型响应` 里。
+
 `web/frontend` 是 Vite + React + TypeScript + Tailwind v4 + shadcn/ui，事件到界面的折叠逻辑集中在 `src/lib/events.ts`，是纯函数，排查渲染顺序问题时可以直接单测。
+
+### 回答渲染
+
+助手回复按 Markdown 渲染：GFM 表格、有序/无序列表、引用、行内代码；代码块按语言高亮，头部带语言标签和复制按钮，明暗主题各用一套配色。
+
+| 行为 | 说明 |
+|---|---|
+| 语言支持 | `python` `typescript` `tsx` `javascript` `jsx` `bash` `json` `yaml` `sql` `css` `markdown` `diff`——只注册这些，`PrismLight` 按需打包 |
+| 未知语言 | 退化成纯文本代码块，不报错也不猜 |
+| 行内 vs 块级 | 有 `language-xxx` 标记或内容跨行就按块级处理，否则按行内代码 |
+| 原始 HTML | 不渲染（`react-markdown` 默认跳过），避免工具输出里混进可执行标记 |
+
+流式过程中未闭合的代码围栏会先按代码块渲染，视觉上会有一次小跳变——比"流式时纯文本、结束后整段换成 Markdown"的闪动要好。
+
+## 测试
+
+```bash
+.venv/bin/pip install -r requirements-dev.txt   # 只需要 httpx
+.venv/bin/python -m tests.run
+```
+
+不联网、不花 token：模型响应由脚本提供（`tests/helpers.py` 的 `ScriptedModel`），工具、HTTP、SSE 全是真实执行，`web/server.py` 也跑在真 uvicorn 上——SSE 的分片和心跳在 ASGI 直连下测不出来。
+
+| 文件 | 覆盖 |
+|---|---|
+| `tests/test_harness.py` | schema 生成、参数校验回灌、审批拒绝、按资源加锁（同文件不丢写 / 不同文件并行）、压缩后无孤立 tool 消息、会话往返、trace 落盘与回放错位检测、`ApprovalGate` 超时与 abort |
+| `tests/test_web.py` | 会话 CRUD、并发提交 409、SSE 事件顺序与 seq 连续、审批回填与重复回填 409、`after` 补发、取消后历史收尾、trace 按 run 分组与坏行容错 |
+
+加用例就是在对应文件的 `_cases` 里写 `report.check(标题, 条件, detail)`：成功打 PASS，失败会把 detail 打出来，退出码非 0。
 
 ## 环境变量
 
@@ -264,12 +309,14 @@ cd web/frontend && npm run build && cd -
 - **`bash` 与文件工具不互斥**：`bash` 之间会串行，但它与 `write_file` 打同一文件时没有锁保护——shell 的副作用无法静态判定，彻底解决需要沙箱或文件变更检测。
 - **token 估算靠字符数**：中日韩字符按 1 token/字、其余按 4 字符/token 粗估，误差可能 20% 以上。
 - **嵌套参数模型未被充分验证**：pydantic 遇到嵌套模型会生成 `$defs` + `$ref`，部分 OpenAI 兼容网关对 `$ref` 支持不完整。
+- **轨迹面板是轮询而非增量**：run 进行中每 2 秒整份重读 trace 文件，会话很长时（几 MB）会明显变慢；真要长跑，需要加"只读新行"的偏移量。
+- **前端产物偏大**：约 531 KB（gzip 165 KB），主要是语法高亮与 Markdown 解析。本地从磁盘加载无感，要放到公网得按需拆包（代码块组件可懒加载）。
 
 ## 下一步
 
-1. 用 trace 攒回归用例集：固定 fixture + 断言工具结果与事件序列
+1. 把真实 trace 收成 fixture：现在的用例用脚本模型覆盖协议与接口，还缺"真实模型那次的输入输出"这一层
 2. `tiktoken` 计量替代字符估算
 3. `bash` 沙箱
 4. MCP 接入：工具层已经是统一注册表，加一个 MCP client 把远端工具注册进来即可；`web/server.py` 只需在装配处多一行
 5. skill：本质是"系统提示词 + 一组工具"的组合包，等工具生态稳定后再抽
-6. 轨迹面板：`/api/sessions/{id}/trace` 已经能取到完整 JSONL，缺的只是右侧折叠 UI
+6. 轨迹面板增强：点某条 `结果` 跳到对话里对应卡片（靠 `call_id` 对齐）；用某条 trace 直接在浏览器里回放一轮（`ReplayModel` 已就绪，缺的是 Web 端入口）

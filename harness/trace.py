@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import json
+import os
 import time
 import uuid
 from dataclasses import fields, is_dataclass
@@ -45,6 +46,22 @@ class Trace:
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._handle = self.path.open("a", encoding="utf-8")
+        self._terminate_partial_line()
+
+    def _terminate_partial_line(self) -> None:
+        """上次进程被杀可能留下半行。
+
+        同一个 trace 文件会被下一次运行继续追加，半行不封口的话新记录会接在后面，
+        两条一起损坏——补一个换行，各坏各的。
+        """
+        size = self.path.stat().st_size
+        if size == 0:
+            return
+        with self.path.open("rb") as handle:
+            handle.seek(-1, os.SEEK_END)
+            if handle.read(1) != b"\n":
+                self._handle.write("\n")
+                self._handle.flush()
 
     def write(self, kind: str, **data: Any) -> None:
         record = {"ts": round(time.time(), 3), "kind": kind}

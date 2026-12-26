@@ -1,4 +1,4 @@
-import type { RunEvent, SessionDetail, SessionSummary } from '@/types'
+import type { RunEvent, SessionDetail, SessionSummary, TraceResponse } from '@/types'
 
 async function readError(response: Response): Promise<string> {
   try {
@@ -39,6 +39,7 @@ export const api = {
       remember,
     }),
   cancel: (runId: string) => postJSON<{ cancelled: boolean }>(`/api/runs/${runId}/cancel`),
+  getTrace: (id: string) => getJSON<TraceResponse>(`/api/sessions/${id}/trace`),
 }
 
 /**

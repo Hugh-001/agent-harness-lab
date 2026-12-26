@@ -1,12 +1,14 @@
-import { useEffect, useRef } from 'react'
-import { Moon, Sparkles, Sun, X } from 'lucide-react'
+import { useEffect, useRef, useState } from 'react'
+import { Moon, PanelRight, Sparkles, Sun, X } from 'lucide-react'
 
 import { Composer } from '@/components/Composer'
 import { MessageItem } from '@/components/MessageItem'
 import { SessionSidebar } from '@/components/SessionSidebar'
+import { TracePanel } from '@/components/TracePanel'
 import { Button } from '@/components/ui/button'
 import { useChat } from '@/hooks/useChat'
 import { useTheme } from '@/hooks/useTheme'
+import { useTrace } from '@/hooks/useTrace'
 
 function EmptyState() {
   return (
@@ -25,6 +27,8 @@ function EmptyState() {
 export default function App() {
   const chat = useChat()
   const { theme, toggle } = useTheme()
+  const [traceOpen, setTraceOpen] = useState(false)
+  const trace = useTrace(chat.sessionId, traceOpen, chat.running)
 
   const scrollRef = useRef<HTMLDivElement>(null)
   // 只有用户本来就在底部时才自动跟随，避免翻看历史时被强行拽回
@@ -55,7 +59,15 @@ export default function App() {
               运行中
             </span>
           )}
-          <div className="ml-auto">
+          <div className="ml-auto flex items-center gap-1">
+            <Button
+              variant={traceOpen ? 'secondary' : 'ghost'}
+              size="icon-sm"
+              onClick={() => setTraceOpen((prev) => !prev)}
+              title={traceOpen ? '收起运行轨迹' : '展开运行轨迹'}
+            >
+              <PanelRight className="size-4" />
+            </Button>
             <Button
               variant="ghost"
               size="icon-sm"
@@ -92,6 +104,7 @@ export default function App() {
                 <MessageItem
                   key={item.id}
                   item={item}
+                  theme={theme}
                   streaming={chat.running && index === lastIndex}
                   onApprove={(callId, approved, remember) =>
                     void chat.approve(callId, approved, remember)
@@ -108,6 +121,16 @@ export default function App() {
           onCancel={() => void chat.cancel()}
         />
       </div>
+
+      {traceOpen && (
+        <TracePanel
+          runs={trace.runs}
+          active={trace.active}
+          loading={trace.loading}
+          onSelectRun={trace.select}
+          onClose={() => setTraceOpen(false)}
+        />
+      )}
     </div>
   )
 }

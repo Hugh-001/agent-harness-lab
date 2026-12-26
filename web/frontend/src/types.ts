@@ -65,9 +65,51 @@ export type ToolItem = {
   durationMs?: number
   dangerous?: boolean
 }
-
 export type ChatItem =
   | { kind: 'user'; id: string; text: string }
   | { kind: 'assistant'; id: string; text: string }
   | ToolItem
   | { kind: 'notice'; id: string; text: string; tone: 'info' | 'error' }
+
+/** trace JSONL 的一条记录。字段随 kind 变化，这里只声明面板用得到的。 */
+export type TraceRecord = {
+  kind: string
+  ts: number
+  event_type?: string
+  turn?: number
+  run_id?: string
+  model?: string
+  max_turns?: number
+  duration_ms?: number
+  finish_reason?: string
+  reason?: string
+  content?: string
+  text?: string
+  error?: string
+  message_count?: number
+  tool_names?: string[]
+  messages?: RawMessage[]
+  usage?: Record<string, number>
+  tool_calls?: ToolCallPayload[]
+  call?: ToolCallPayload
+  result?: {
+    call_id: string
+    name: string
+    content: string
+    is_error: boolean
+    duration_ms: number
+  }
+}
+
+export type TraceRun = {
+  run_id: string
+  started_at: number | null
+  model: string | null
+  records: TraceRecord[]
+}
+
+export type TraceResponse = {
+  path: string
+  runs: TraceRun[]
+}
+

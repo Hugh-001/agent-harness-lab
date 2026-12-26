@@ -1,0 +1,267 @@
+"""harness 层回归：schema、参数校验、审批、按资源加锁、压缩、会话、trace 回放。
+
+改 harness 之后先跑这个——它不联网、不花 token。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import time
+
+from pydantic import BaseModel, Field
+
+from harness import (
+    Agent,
+    ApprovalGate,
+    Context,
+    ErrorEvent,
+    Message,
+    ReplayModel,
+    SessionError,
+    TextDelta,
+    ToolCall,
+    ToolRegistry,
+    ToolResult,
+    Trace,
+    TracedAgent,
+    TracedModel,
+    build_spec,
+    load_session,
+    save_session,
+)
+
+from .helpers import Report, ScriptedModel, temp_dir
+
+
+class GrepArgs(BaseModel):
+    """在文件里搜索文本。"""
+
+    pattern: str = Field(description="正则表达式")
+    path: str = Field(default=".", description="搜索范围")
+
+
+class AppendArgs(BaseModel):
+    """向文件追加一行。"""
+
+    path: str
+    line: str
+
+
+class NoteArgs(BaseModel):
+    """记录一条笔记。"""
+
+    text: str
+
+
+def _grep(args: GrepArgs) -> str:
+    return args.pattern
+
+
+async def _tools_case(report: Report) -> None:
+    spec = build_spec(_grep)
+    report.check(
+        "schema 来自 pydantic 且去掉了 title",
+        spec.parameters["properties"]["pattern"]["description"] == "正则表达式"
+        and "title" not in spec.parameters
+        and spec.parameters["required"] == ["pattern"],
+        spec.parameters,
+    )
+
+    registry = ToolRegistry()
+    registry.register(_grep, name="grep")
+
+    missing = await registry.execute(ToolCall("c1", "grep", {}))
+    report.check(
+        "缺必填参数时把校验错误回灌给模型",
+        missing.is_error and "pattern" in missing.content,
+        missing.content,
+    )
+
+    unknown = await registry.execute(ToolCall("c2", "nope", {}))
+    report.check("未知工具直接报错", unknown.is_error and "nope" in unknown.content, unknown.content)
+
+    async def deny(call: ToolCall) -> bool:
+        return False
+
+    denied = ToolRegistry(approve=deny)
+    denied.register(_grep, name="grep")
+    blocked = await denied.execute(ToolCall("c3", "grep", {"pattern": "x"}))
+    report.check("审批拒绝后不回灌执行结果", blocked.is_error and "拒绝" in blocked.content, blocked.content)
+
+
+async def _lock_case(report: Report) -> None:
+    """同一文件的并发写不能丢；不同文件必须能并行。
+
+    追加工具先读后写，中间 sleep 一个窗口——没有锁就必然丢写，
+    这正是之前工具串行/并行那个坑的复现条件。
+    """
+    root = temp_dir()
+
+    async def append(args: AppendArgs) -> str:
+        await asyncio.sleep(0.03)
+        target = root / args.path
+        current = target.read_text(encoding="utf-8") if target.exists() else ""
+        target.write_text(current + args.line + "\n", encoding="utf-8")
+        return "ok"
+
+    registry = ToolRegistry()
+    registry.register(append, lock=lambda args: str((root / args.path).resolve()))
+
+    await asyncio.gather(
+        *[
+            registry.execute(ToolCall(f"s{i}", "append", {"path": "same.txt", "line": str(i)}))
+            for i in range(10)
+        ]
+    )
+    lines = (root / "same.txt").read_text(encoding="utf-8").splitlines()
+    report.check("同文件并发不丢写", len(lines) == 10, lines)
+
+    started = time.monotonic()
+    await asyncio.gather(
+        *[
+            registry.execute(ToolCall(f"p{i}", "append", {"path": f"f{i}.txt", "line": "x"}))
+            for i in range(3)
+        ]
+    )
+    elapsed = time.monotonic() - started
+    # 三个文件各 0.03s：串行要 0.09s，并行应接近 0.03s
+    report.check("不同文件之间并行", elapsed < 0.075, f"{elapsed:.3f}s")
+
+
+async def _context_case(report: Report) -> None:
+    context = Context(system_prompt="你是测试 agent", max_tokens=200, keep_recent=4, tool_result_limit=50)
+    for index in range(12):
+        context.add(Message.user(f"问题 {index} " + "x" * 40))
+        context.add(Message.assistant("好的", [ToolCall(f"c{index}", "bash", {"command": "ls"})]))
+        context.add(Message.tool(ToolResult(f"c{index}", "bash", "y" * 200)))
+
+    before = context.tokens()
+    context.compact()
+    after = context.tokens()
+
+    report.check("压缩后 token 下降", after < before, f"{before} -> {after}")
+    report.check(
+        "压缩后没有孤立 tool 消息",
+        context.messages[0].role == "system"
+        and all(
+            message.role != "tool" or (index > 0 and context.messages[index - 1].role == "assistant")
+            for index, message in enumerate(context.messages)
+        ),
+        [message.role for message in context.messages],
+    )
+    report.check(
+        "旧工具结果被截断成摘要",
+        any("工具结果已压缩" in message.content for message in context.messages if message.role == "tool"),
+    )
+
+
+async def _session_case(report: Report) -> None:
+    path = temp_dir() / "session.json"
+    context = Context(system_prompt="s")
+    context.add(Message.user("你好"))
+    context.add(Message.assistant("在", [ToolCall("c1", "bash", {"command": "ls"})]))
+    save_session(path, context, {"title": "测试会话"})
+
+    loaded, meta = load_session(path)
+    report.check(
+        "会话往返保持消息与 tool_calls",
+        len(loaded.messages) == 3
+        and loaded.messages[2].tool_calls[0].name == "bash"
+        and meta.get("title") == "测试会话",
+        loaded.to_dict(),
+    )
+
+    broken = path.parent / "broken.json"
+    broken.write_text('{"version": 99, "context": {}}', encoding="utf-8")
+    try:
+        load_session(broken)
+        raised = False
+    except SessionError:
+        raised = True
+    report.check("版本不兼容抛 SessionError", raised)
+
+
+async def _trace_case(report: Report) -> None:
+    """跑一遍假对话 → 落 trace → 用 trace 离线回放，事件序列必须一致。"""
+    steps = [
+        {
+            "text": "先记一条笔记。",
+            "tool_calls": [ToolCall("c1", "note", {"text": "hi"})],
+            "finish_reason": "tool_calls",
+        },
+        {"text": "完成。", "usage": {"total_tokens": 9}},
+    ]
+
+    def build(model, context: Context) -> Agent:
+        registry = ToolRegistry()
+        registry.register(_note)
+        return Agent(model=model, tools=registry, context=context, max_turns=4)
+
+    trace_path = temp_dir() / "run.jsonl"
+    trace = Trace(trace_path)
+    first_agent = build(TracedModel(ScriptedModel(steps), trace), Context(system_prompt="s"))
+    first = [event async for event in TracedAgent(first_agent, trace).run("记一下")]
+    trace.close()
+
+    kinds = trace_path.read_text(encoding="utf-8")
+    report.check(
+        "trace 落盘包含模型请求与响应",
+        kinds.count('"kind": "model_response"') == 2 and '"kind": "model_request"' in kinds,
+    )
+
+    second_agent = build(ReplayModel(trace_path), Context(system_prompt="s"))
+    second = [event async for event in second_agent.run("记一下")]
+
+    def outline(events: list) -> list[str]:
+        return [type(event).__name__ for event in events if not isinstance(event, TextDelta)]
+
+    report.check("trace 回放事件序列一致", outline(first) == outline(second), (outline(first), outline(second)))
+
+    # 历史比记录多一条 → 请求的消息数对不上，回放必须报错而不是用错位的响应
+    drifted_context = Context(system_prompt="s")
+    drifted_context.add(Message.assistant("记录里没有的一条历史"))
+    drifted_events = [
+        event async for event in build(ReplayModel(trace_path), drifted_context).run("记一下")
+    ]
+    errors = [event.message for event in drifted_events if isinstance(event, ErrorEvent)]
+    report.check("回放错位能被检测到", any("错位" in message for message in errors), errors)
+
+
+def _note(args: NoteArgs) -> str:
+    return f"收到 {args.text}"
+
+
+async def _gate_case(report: Report) -> None:
+    seen = []
+    gate = ApprovalGate(on_request=lambda request: seen.append(request), timeout=0.05)
+
+    report.check("只读工具免审", await gate(ToolCall("c0", "read_file", {})) is True)
+
+    pending = asyncio.create_task(gate(ToolCall("c1", "bash", {"command": "sudo ls"})))
+    await asyncio.sleep(0.01)
+    report.check(
+        "危险命令被标记并挂起",
+        gate.pending == ["c1"] and seen and seen[-1].dangerous is True,
+        (gate.pending, seen),
+    )
+    report.check("前端回填后放行", gate.resolve("c1", True) is True and await pending is True)
+
+    report.check("超时按拒绝处理", await gate(ToolCall("c2", "write_file", {"path": "x"})) is False)
+
+    waiting = asyncio.create_task(gate(ToolCall("c3", "write_file", {"path": "y"})))
+    await asyncio.sleep(0.01)
+    gate.abort()
+    report.check("abort 释放等待中的确认", await waiting is False)
+
+
+async def _cases(report: Report) -> None:
+    await _tools_case(report)
+    await _lock_case(report)
+    await _context_case(report)
+    await _session_case(report)
+    await _trace_case(report)
+    await _gate_case(report)
+
+
+def run(report: Report) -> None:
+    asyncio.run(_cases(report))
