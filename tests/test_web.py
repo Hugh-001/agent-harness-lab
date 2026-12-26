@@ -211,6 +211,17 @@ async def _replay_case(report: Report, client: httpx.AsyncClient, base: str) -> 
     contents = [message["content"] for message in detail["messages"] if message["role"] == "user"]
     report.check("回放会话保留了同一条用户输入", contents == ["跑个命令"], contents)
 
+    # 重启服务时历史只能从 trace 重建（会话文件里没有消息）
+    restored = srv.SessionStore(srv.SESSIONS_DIR)
+    same = restored.sessions.get(session_id)
+    report.check(
+        "重启后能从 trace 重建会话",
+        same is not None
+        and [message.role for message in same.context.messages]
+        == [message["role"] for message in (await client.get(f"/api/sessions/{session_id}")).json()["messages"]],
+        None if same is None else [message.role for message in same.context.messages],
+    )
+
 
 async def _trace_cases(report: Report, client: httpx.AsyncClient, session_id: str) -> None:
     trace = (await client.get(f"/api/sessions/{session_id}/trace")).json()

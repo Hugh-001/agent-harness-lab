@@ -214,10 +214,12 @@ class SessionStore:
 
     def save(self, session: SessionRuntime) -> None:
         session.updated_at = time.time()
+        # trace 是唯一事实来源，会话文件只留元信息与 trace 路径
         save_session(
             session.path,
-            session.context,
             {"title": session.title, "workspace": str(WORKSPACE)},
+            context=session.context,
+            trace=session.trace_path,
         )
 
     def get(self, session_id: str) -> SessionRuntime:

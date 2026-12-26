@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import shutil
 import tempfile
 import time
@@ -206,11 +207,12 @@ async def _summary_case(report: Report) -> None:
 
 
 async def _session_case(report: Report) -> None:
+    # 无 trace 时退化为直接存 context（纯 CLI 会话）
     path = temp_dir() / "session.json"
     context = Context(system_prompt="s")
     context.add(Message.user("你好"))
     context.add(Message.assistant("在", [ToolCall("c1", "bash", {"command": "ls"})]))
-    save_session(path, context, {"title": "测试会话"})
+    save_session(path, {"title": "测试会话"}, context=context)
 
     loaded, meta = load_session(path)
     report.check(
@@ -229,6 +231,80 @@ async def _session_case(report: Report) -> None:
     except SessionError:
         raised = True
     report.check("版本不兼容抛 SessionError", raised)
+
+
+async def _trace_source_case(report: Report) -> None:
+    """trace 是唯一事实来源：会话文件不含消息，历史从 trace 重建。"""
+    directory = temp_dir()
+    trace_path = directory / "session-trace.jsonl"
+    trace = Trace(trace_path)
+
+    trace.write("session", run_id="r1", model="x", system_prompt="你是测试 agent")
+    steps = [
+        {
+            "text": "先记一条。",
+            "tool_calls": [ToolCall("c1", "note", {"text": "x"})],
+            "finish_reason": "tool_calls",
+        },
+        {"text": "完成。"},
+    ]
+    registry = ToolRegistry()
+    registry.register(_note, name="note")
+    context = Context("你是测试 agent")
+    agent = TracedAgent(
+        Agent(model=TracedModel(ScriptedModel(steps), trace), tools=registry, context=context),
+        trace,
+    )
+    [event async for event in agent.run("做个测试")]
+    trace.close()
+
+    path = directory / "session.json"
+    save_session(path, {"title": "只存元信息"}, context=context, trace=trace_path)
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    report.check("会话文件不再内嵌消息", "context" not in payload and payload.get("trace"), payload)
+
+    loaded, meta = load_session(path)
+    roles = [message.role for message in loaded.messages]
+    report.check(
+        "历史从 trace 完整重建",
+        roles == ["system", "user", "assistant", "tool", "assistant"],
+        roles,
+    )
+    report.check(
+        "重建后内容与工具结果不丢",
+        loaded.messages[1].content == "做个测试"
+        and loaded.messages[3].content == "收到 x"
+        and loaded.messages[4].content == "完成。",
+        [(message.role, message.content[:20]) for message in loaded.messages],
+    )
+    report.check("加载后能拿到 trace 路径", meta.get("trace_path") == str(trace_path), meta)
+
+    # 老版本（v1）文件仍可直接读
+    legacy = directory / "legacy.json"
+    legacy.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "meta": {"title": "老会话"},
+                "context": {"system_prompt": "s", "messages": [{"role": "system", "content": "s"}]},
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    old, old_meta = load_session(legacy)
+    report.check("v1 会话文件仍可读", old_meta.get("title") == "老会话" and len(old.messages) == 1)
+
+    # 新建但还没跑过的会话：trace 文件尚不存在，靠快照兜底
+    fresh_trace = directory / "not-yet.jsonl"
+    fresh = directory / "fresh.json"
+    save_session(fresh, {"title": "空会话"}, context=Context("s"), trace=fresh_trace)
+    fresh_loaded, _ = load_session(fresh)
+    report.check(
+        "未跑过的会话也能加载",
+        [message.role for message in fresh_loaded.messages] == ["system"],
+        [message.role for message in fresh_loaded.messages],
+    )
 
 
 async def _trace_case(report: Report) -> None:
@@ -462,6 +538,7 @@ async def _cases(report: Report) -> None:
     await _summary_case(report)
     await _steering_case(report)
     await _session_case(report)
+    await _trace_source_case(report)
     await _trace_case(report)
     await _replay_run_case(report)
     await _gate_case(report)

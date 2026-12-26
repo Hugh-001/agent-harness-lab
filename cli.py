@@ -233,8 +233,9 @@ async def main() -> None:
             return
         save_session(
             session_path,
-            base_agent.context,
             meta={"workspace": str(workspace), "model": "replay" if replay is not None else config.model},
+            context=base_agent.context,
+            trace=trace.path if trace is not None else None,
         )
 
     try:

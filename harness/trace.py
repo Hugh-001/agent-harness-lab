@@ -21,8 +21,18 @@ from pathlib import Path
 from typing import Any, AsyncIterator
 
 from .agent import Agent
+from .context import Context
 from .model import ModelError
-from .protocol import Message, ModelDone, ModelEvent, ModelResponse, TextDelta, ToolCall, ToolSpec
+from .protocol import (
+    Message,
+    ModelDone,
+    ModelEvent,
+    ModelResponse,
+    TextDelta,
+    ToolCall,
+    ToolResult,
+    ToolSpec,
+)
 
 
 def encode(value: Any) -> Any:
@@ -52,6 +62,133 @@ def _read_records(path: Path) -> list[dict[str, Any]]:
             # 进程被杀可能留下半行，跳过而不是整份作废
             continue
     return records
+
+
+def load_context(path: str | Path, *, system_prompt: str = "", max_tokens: int = 32000) -> Context:
+    """从 trace 重建会话历史。
+
+    trace 是唯一事实来源。做法不是逐事件重放，而是取最后一次 model_request
+    的完整消息快照——它已经吸收了压缩、摘要与插话的结果——再补上这次请求
+    之后发生的 assistant 回复与工具结果。快照比重放事件更忠实。
+    """
+    records = _read_records(Path(path))
+
+    base_prompt = system_prompt
+    for record in records:
+        if record.get("kind") == "session" and record.get("system_prompt"):
+            base_prompt = str(record["system_prompt"])
+
+    last_request = -1
+    for index, record in enumerate(records):
+        if record.get("kind") == "model_request":
+            last_request = index
+
+    if last_request >= 0:
+        messages = _decode_messages(records[last_request].get("messages") or [])
+        tail = records[last_request + 1 :]
+    else:
+        messages = [Message.system(base_prompt)]
+        tail = records
+
+    for record in tail:
+        kind = record.get("kind")
+        if kind == "model_response":
+            response = _decode_response(record)
+            messages.append(Message.assistant(response.content, response.tool_calls))
+        elif kind == "event":
+            event = record.get("event")
+            if isinstance(event, dict) and isinstance(event.get("result"), dict):
+                messages.append(Message.tool(_decode_result(event["result"])))
+
+    if messages and messages[0].role == "system":
+        base_prompt = messages[0].content
+    _close_dangling(messages)
+
+    context = Context(system_prompt=base_prompt, max_tokens=max_tokens)
+    context.messages = messages
+    return context
+
+
+def _decode_messages(items: list[Any]) -> list[Message]:
+    messages: list[Message] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        messages.append(
+            Message(
+                role=item.get("role", "user"),
+                content=str(item.get("content") or ""),
+                tool_calls=_decode_calls(item.get("tool_calls")),
+                tool_call_id=item.get("tool_call_id"),
+            )
+        )
+    return messages
+
+
+def _decode_calls(items: Any) -> list[ToolCall]:
+    calls: list[ToolCall] = []
+    for item in items or []:
+        if not isinstance(item, dict):
+            continue
+        calls.append(
+            ToolCall(
+                call_id=str(item.get("call_id") or ""),
+                name=str(item.get("name") or ""),
+                arguments=item.get("arguments") or {},
+            )
+        )
+    return calls
+
+
+def _decode_response(record: dict[str, Any]) -> ModelResponse:
+    return ModelResponse(
+        content=str(record.get("content") or ""),
+        tool_calls=_decode_calls(record.get("tool_calls")),
+        finish_reason=str(record.get("finish_reason") or ""),
+        usage=record.get("usage") or {},
+    )
+
+
+def _decode_result(payload: dict[str, Any]) -> ToolResult:
+    return ToolResult(
+        call_id=str(payload.get("call_id") or ""),
+        name=str(payload.get("name") or ""),
+        content=str(payload.get("content") or ""),
+        is_error=bool(payload.get("is_error")),
+        duration_ms=int(payload.get("duration_ms") or 0),
+    )
+
+
+def _close_dangling(messages: list[Message]) -> None:
+    """给没有结果的工具调用补一条占位消息。
+
+    run 在工具执行中途被杀时，trace 里只有 assistant(tool_calls) 没有 tool 结果，
+    这种历史发给接口会被拒（tool 消息必须紧跟 tool_calls）。
+    """
+    index = 0
+    while index < len(messages):
+        message = messages[index]
+        if message.role != "assistant" or not message.tool_calls:
+            index += 1
+            continue
+
+        cursor = index + 1
+        answered: set[str] = set()
+        while cursor < len(messages) and messages[cursor].role == "tool":
+            answered.add(messages[cursor].tool_call_id or "")
+            cursor += 1
+
+        missing = [call.call_id for call in message.tool_calls if call.call_id not in answered]
+        for offset, call_id in enumerate(missing):
+            messages.insert(
+                cursor + offset,
+                Message(
+                    role="tool",
+                    content="[本轮被中断，没有取到工具结果]",
+                    tool_call_id=call_id,
+                ),
+            )
+        index = cursor + len(missing)
 
 
 def _select_run(records: list[dict[str, Any]], run_id: str, path: Path) -> list[dict[str, Any]]:

@@ -24,7 +24,7 @@ from .protocol import (
 from .sandbox import SandboxConfig, landlock_abi
 from .session import SessionError, load_session, new_session_path, save_session
 from .tools import ToolRegistry, build_spec, register_builtin
-from .trace import ReplayModel, Trace, TracedAgent, TracedModel, new_trace_path
+from .trace import ReplayModel, Trace, TracedAgent, TracedModel, load_context, new_trace_path
 
 __all__ = [
     "Agent",
@@ -69,6 +69,7 @@ __all__ = [
     "load_env",
     "load_mcp_config",
     "load_session",
+    "load_context",
     "make_system_prompt",
     "mcp_config_path",
     "new_session_path",
