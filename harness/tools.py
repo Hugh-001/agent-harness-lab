@@ -71,6 +71,8 @@ class Tool:
     model: type[BaseModel] | None
     is_async: bool
     lock_key: Callable[[Any], str] | None = None
+    # 外部工具（MCP）的 schema 不来自 pydantic，直接把原始 arguments 字典传进去
+    pass_arguments: bool = False
 
 
 class ToolRegistry:
@@ -113,6 +115,27 @@ class ToolRegistry:
     def specs(self) -> list[ToolSpec]:
         return [tool.spec for tool in self._tools.values()]
 
+    def register_spec(
+        self,
+        spec: ToolSpec,
+        fn: Callable[..., Any],
+        lock: Callable[[Any], str] | None = None,
+        pass_arguments: bool = False,
+    ) -> None:
+        """注册一个现成的 ToolSpec。
+
+        给 MCP 这类"schema 由外部提供"的工具用：它们的 inputSchema 已经是 JSON Schema，
+        套不进 pydantic 的 Args 模型，所以执行时把 arguments 字典原样交给 fn。
+        """
+        self._tools[spec.name] = Tool(
+            spec=spec,
+            fn=fn,
+            model=None,
+            is_async=inspect.iscoroutinefunction(fn),
+            lock_key=lock,
+            pass_arguments=pass_arguments,
+        )
+
     def __len__(self) -> int:
         return len(self._tools)
 
@@ -140,6 +163,9 @@ class ToolRegistry:
                 return ToolResult(
                     call.call_id, call.name, f"参数校验失败：{_format_errors(exc)}", is_error=True
                 )
+        elif tool.pass_arguments:
+            # 外部工具的 schema 由对端负责校验，这里只保证类型是字典
+            args = (dict(call.arguments),)
 
         started = time.monotonic()
         # 只对声明了锁的工具做串行化：不同 key 仍然并发，同 key 才排队。

@@ -2,8 +2,9 @@
 
 from .agent import DEFAULT_SYSTEM_PROMPT, Agent
 from .approval import SAFE_TOOLS, ApprovalGate, ApprovalRequest, is_dangerous
-from .config import build_model_config, load_env, make_system_prompt, summary_enabled
+from .config import build_model_config, load_env, make_system_prompt, mcp_config_path, summary_enabled
 from .context import Context, ContextStats, estimate_tokens
+from .mcp import McpClient, McpError, McpManager, McpServerConfig, load_mcp_config
 from .model import ModelClient, ModelConfig, ModelError
 from .protocol import (
     ErrorEvent,
@@ -35,6 +36,10 @@ __all__ = [
     "ErrorEvent",
     "Event",
     "Message",
+    "McpClient",
+    "McpError",
+    "McpManager",
+    "McpServerConfig",
     "ModelClient",
     "ModelConfig",
     "ModelDone",
@@ -62,8 +67,10 @@ __all__ = [
     "is_dangerous",
     "landlock_abi",
     "load_env",
+    "load_mcp_config",
     "load_session",
     "make_system_prompt",
+    "mcp_config_path",
     "new_session_path",
     "new_trace_path",
     "register_builtin",

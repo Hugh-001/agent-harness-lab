@@ -7,13 +7,13 @@ from __future__ import annotations
 
 import sys
 
-from . import test_harness, test_web
+from . import test_harness, test_mcp, test_web
 from .helpers import Report
 
 
 def main() -> int:
     total = failed = 0
-    for suite in (test_harness, test_web):
+    for suite in (test_harness, test_mcp, test_web):
         report = Report(suite.__name__)
         print(f"\n[{suite.__name__}]")
         suite.run(report)

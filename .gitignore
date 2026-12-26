@@ -14,6 +14,8 @@ tmp/
 
 # 忽略根目录下的文件/目录（开头加 /）
 /.env
+# MCP server 配置（常带 token / 本机路径，不随仓库走）
+/mcp.json
 
 # Python
 __pycache__/

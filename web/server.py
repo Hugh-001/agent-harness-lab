@@ -21,6 +21,7 @@ import os
 import time
 import uuid
 from dataclasses import asdict, dataclass, field
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, AsyncIterator
 
@@ -35,6 +36,7 @@ from harness import (
     ApprovalRequest,
     Context,
     ErrorEvent,
+    McpManager,
     ModelClient,
     TextDelta,
     ToolCallEvent,
@@ -47,8 +49,10 @@ from harness import (
     TurnStart,
     build_model_config,
     load_env,
+    load_mcp_config,
     load_session,
     make_system_prompt,
+    mcp_config_path,
     new_session_path,
     register_builtin,
     save_session,
@@ -274,6 +278,12 @@ async def _pump(session: SessionRuntime, run: RunState, prompt: str) -> None:
 
     registry = ToolRegistry(approve=gate)
     register_builtin(registry, WORKSPACE)
+    # MCP 连接是进程级的（见 lifespan），这里只是把工具挂到本轮的注册表上
+    if mcp_manager is not None:
+        try:
+            await mcp_manager.register(registry)
+        except Exception as exc:
+            await run.publish({"type": "error", "message": f"MCP 工具注册失败：{exc}"})
     agent = Agent(
         model=TracedModel(ModelClient(config), trace),
         tools=registry,
@@ -319,7 +329,24 @@ class ApprovalIn(BaseModel):
     remember: bool = False
 
 
-app = FastAPI(title="agent harness web", version="1.0")
+mcp_manager: McpManager | None = None
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    """MCP 连接跟着进程走：启动时拉起、退出时清理，不随单轮 run 重建。"""
+    global mcp_manager
+    mcp_manager = McpManager(load_mcp_config(mcp_config_path()))
+    for problem in await mcp_manager.start():
+        # 单个 server 起不来只是少一组工具，服务继续可用
+        print(f"[mcp] {problem}")
+    try:
+        yield
+    finally:
+        await mcp_manager.close()
+
+
+app = FastAPI(title="agent harness web", version="1.0", lifespan=lifespan)
 
 
 @app.get("/api/sessions")

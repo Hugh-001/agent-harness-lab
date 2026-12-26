@@ -27,6 +27,7 @@
 | `harness/tools.py` | pydantic schema、注册表、审批、超时、截断、内置工具 | 模型调用 |
 | `harness/approval.py` | 审批策略（免审白名单、危险命令）与 Future 版审批闸门 | provider 字段、渲染 |
 | `harness/sandbox.py` | landlock 规则：bash 只能写工作目录与 `/tmp` | 沙箱实现细节 |
+| `harness/mcp.py` | MCP 客户端（stdio）与工具注册 | 工具层细节 |
 | `harness/context.py` | 历史容器、token 计量、摘要切分、三级压缩 | 循环逻辑 |
 | `harness/agent.py` | 循环、停止条件、并行调度、中断收尾、yield 事件 | print、provider 格式 |
 | `harness/trace.py` | JSONL 落盘、模型/事件包装、离线回放 | 业务逻辑、网络调用 |
@@ -158,6 +159,34 @@ AGENT_SANDBOX=off    # 明确不隔离
 | landlock 不可用（旧内核 / macOS） | `auto` 照常执行并在结果里明确提示"未隔离"；`on` 直接拒绝 |
 
 沙箱上线时故意留了这句提示：本该隔离却没隔离，必须让模型和用户都看见，而不是静默裸跑。
+
+## MCP 接入
+
+项目根目录放一个 `mcp.json`，启动时自动拉起 MCP server，把它们的工具挂到统一注册表：
+
+```json
+{
+  "servers": {
+    "filesystem": {
+      "command": ["npx", "-y", "@modelcontextprotocol/server-filesystem", "/path/to/project"],
+      "env": {"TOKEN": "..."}
+    }
+  }
+}
+```
+
+| 行为 | 说明 |
+|---|---|
+| 传输 | stdio（JSON-RPC 2.0，按行分帧），只实现 `initialize` / `tools/list` / `tools/call` |
+| 工具命名 | `mcp__<server>__<tool>`，不同 server 的同名工具不会互相覆盖 |
+| 审批 | 远端工具默认需要确认，卡片上能看到 `[MCP:<server>]` 来源 |
+| 失败 | 远端 `isError` 转成 `is_error` 的工具结果；连接断开后调用返回错误，而不是悄悄摘掉工具 |
+| 生命周期 | 连接跟着进程（Web 在 lifespan 里建/关），不随单轮 run 重建 |
+| 回放 | `--replay` 时不加载 MCP：工具清单要和记录时完全一致，否则 trace 立刻错位 |
+
+不引 MCP SDK：协议只有三步握手加两个方法，自己实现不到百行，省掉一层版本耦合。远端工具的 schema 直接来自对端的 `inputSchema`，走 `ToolRegistry.register_spec` 注册，不经过 pydantic（校验由对端负责）。
+
+`AGENT_MCP_CONFIG` 可以指向别的配置文件；没有 `mcp.json` 就是纯内置工具，不报错。单个 server 起不来只少一组工具，服务照常可用。
 
 ## 上下文压缩
 
@@ -334,6 +363,7 @@ cd web/frontend && npm run build && cd -
 | `AGENT_APPROVAL_TIMEOUT` | `300` | Web 审批超时秒数，超时按拒绝处理 |
 | `AGENT_SUMMARIZE` | `1` | 设为 `0` 时上下文超预算直接截断，不调用模型做摘要 |
 | `AGENT_SANDBOX` | `auto` | bash 隔离策略：`on` 必须有沙箱、`auto` 能用就用、`off` 不隔离 |
+| `AGENT_MCP_CONFIG` | `mcp.json` | MCP server 配置路径，文件不存在就只用内置工具 |
 
 ## 已知限制
 
@@ -348,7 +378,7 @@ cd web/frontend && npm run build && cd -
 ## 下一步
 
 1. 把真实 trace 收成 fixture：现在的用例用脚本模型覆盖协议与接口，还缺"真实模型那次的输入输出"这一层
-2. MCP 接入：工具层已经是统一注册表，加一个 MCP client 把远端工具注册进来即可；`web/server.py` 只需在装配处多一行
-3. skill：本质是"系统提示词 + 一组工具"的组合包，等工具生态稳定后再抽
-4. 轨迹面板增强：点某条 `结果` 跳到对话里对应卡片（靠 `call_id` 对齐）；用某条 trace 直接在浏览器里回放一轮（`ReplayModel` 已就绪，缺的是 Web 端入口）
-5. 读隔离与网络出站管控：landlock 也能管 `READ_FILE`，配合白名单与网络命名空间，才能跑不可信任务
+2. skill：本质是"系统提示词 + 一组工具"的组合包，等工具生态稳定后再抽
+3. 轨迹面板增强：点某条 `结果` 跳到对话里对应卡片（靠 `call_id` 对齐）；用某条 trace 直接在浏览器里回放一轮（`ReplayModel` 已就绪，缺的是 Web 端入口）
+4. 读隔离与网络出站管控：landlock 也能管 `READ_FILE`，配合白名单与网络命名空间，才能跑不可信任务
+5. MCP 增强：HTTP/SSE 传输、服务端推送的工具变更通知、resources 与 prompts 两类能力

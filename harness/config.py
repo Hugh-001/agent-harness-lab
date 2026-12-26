@@ -46,4 +46,9 @@ def summary_enabled() -> bool:
     return os.environ.get("AGENT_SUMMARIZE", "1") != "0"
 
 
-__all__ = ["build_model_config", "load_env", "make_system_prompt", "summary_enabled"]
+def mcp_config_path() -> Path:
+    """MCP server 配置路径：默认当前目录下的 mcp.json，可用 AGENT_MCP_CONFIG 覆盖。"""
+    return Path(os.environ.get("AGENT_MCP_CONFIG", "mcp.json")).expanduser()
+
+
+__all__ = ["build_model_config", "load_env", "make_system_prompt", "mcp_config_path", "summary_enabled"]

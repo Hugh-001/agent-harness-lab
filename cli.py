@@ -22,6 +22,7 @@ from harness import (
     Agent,
     Context,
     ErrorEvent,
+    McpManager,
     ModelClient,
     ReplayModel,
     SAFE_TOOLS,
@@ -38,8 +39,10 @@ from harness import (
     build_model_config,
     is_dangerous,
     load_env,
+    load_mcp_config,
     load_session,
     make_system_prompt,
+    mcp_config_path,
     new_trace_path,
     register_builtin,
     save_session,
@@ -211,6 +214,17 @@ async def main() -> None:
         workspace, can_prompt=sys.stdin.isatty(), model=model, context=context
     )
     base_agent: Agent = agent
+
+    # 回放必须用与记录时完全一致的工具清单，不能临时挂 MCP 工具进去
+    manager: McpManager | None = None
+    if replay is None:
+        manager = McpManager(load_mcp_config(mcp_config_path()))
+        for problem in await manager.start():
+            print(f"{YELLOW}⚠ MCP {problem}{RESET}")
+        count = await manager.register(base_agent.tools)
+        if count:
+            print(f"{DIM}MCP：已接入 {count} 个远端工具{RESET}")
+
     if trace is not None:
         agent = TracedAgent(agent, trace)
 
@@ -252,6 +266,8 @@ async def main() -> None:
             except Exception as exc:
                 print(f"{RED}✗ {type(exc).__name__}: {exc}{RESET}")
     finally:
+        if manager is not None:
+            await manager.close()
         if session_path is not None:
             persist()
             print(f"{DIM}session: {session_path}{RESET}")
